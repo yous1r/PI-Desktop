@@ -355,6 +355,22 @@ holds `approver` and Host policy allows approvers to use the session's own
 mode. The applied value is reported as `effectivePermissionMode` and never
 changes the durable session mode.
 
+The Agent Host derives the ceiling from the authenticated principal, never
+from client input, and host-core enforces it. `session.beginTurn` records the
+ceiling on the durable turn, and a queued turn carries it in its queue record,
+including across a restart. Every tool authorization takes the stricter of the
+session mode current at that decision and the ceiling of the turn the call
+belongs to, so a later session change, a subagent's own permission scope, or
+delegated work that outlives the turn cannot broaden it. A session created
+while a ceiling-bound turn of its parent is running inherits no broader mode,
+and a session message sent during that turn carries no broader ceiling. Such a
+turn cannot arrange an automatic background-job continuation, which would
+start a later Desktop turn under the session mode. A turn
+whose ceiling the Host cannot record does not run, and the client receives
+`PERMISSION_CEILING_UNAVAILABLE`. Existing approvals, workspace and path checks
+are unchanged; anything that needs a decision under `ask` uses the existing
+local approval flow.
+
 The ceiling applies to Gateway-routed principals. A desktop device paired
 through the SSH bootstrap (§3.4) holds `owner` on that Host and is exempt:
 an SSH login already grants shell access to the machine, so a ceiling would
@@ -429,6 +445,14 @@ connection fail before they reach the Agent runtime.
    chunks, deletes its copy when `attachment/complete` succeeds or the upload
    expires, and never inspects, persists, or serves those bytes elsewhere.
 
+The direct-to-Desktop [LAN WebUI](../01-product/03-lan-webui-mvp.md) does not
+reserve RACP upload slots or accept URLs. It accepts bounded bytes only as
+part of an authenticated turn submission to an eligible local session. Main
+uses exclusive generated files under that session's existing scratch root,
+checks raster headers before considering image inlining, and does not serve
+the stored files to the browser. The turn's existing permission ceiling and
+path checks still apply; uploads never add a workspace root.
+
 ## 7. Tool and approval security
 
 Remote control MUST use the existing host-owned tool execution path. It MUST
@@ -465,6 +489,17 @@ An approval response that arrives after disconnect, expiry, abort, crash, or
 turn completion is a no-op or a structured stale/expired error. It never
 restarts the turn. The first valid decision wins across local and remote
 clients; later valid responses receive the stored result.
+
+The [LAN WebUI](../01-product/03-lan-webui-mvp.md#6-access-and-privacy-w06) is a
+separate, direct-to-Desktop profile, not a RACP approver role. Pairing alone
+never grants approval. Desktop can opt one paired device into `allow-once`
+and `deny` on its own active local Agent turns for `Bash`, `Write`, and `Edit`.
+The LAN edge rechecks device expiry and revocation, session scope, current
+turn ownership and the Host's originating request identity before dispatch.
+The browser does not receive tool arguments or a session grant; host-core
+settles the same local request at most once under the unchanged `ask` ceiling.
+The local request lifetime remains unchanged. There is no change to RACP
+roles, the remote approval lifetime, or the SSH exception.
 
 A remote session's catalog contains the remote Host's tools plus the tools
 the paired desktop advertised for relay: its user-configured MCP servers and
@@ -647,7 +682,7 @@ ADR 0293): the credential-handling rules above and gate 21. It relaxes
 `BatchMode=yes` for a password target only, with `NumberOfPasswordPrompts=1`
 and `PubkeyAuthentication=no`, and keeps a key or agent as the default path.
 
-## Workspace service profile (ADR 0340)
+## Workspace service profile (ADR 0349)
 
 The owner-only `workspace/plugin`, `workspace/process` and `workspace/terminal`
 operations add versioned workspace capabilities independent of remote Agent
@@ -657,6 +692,6 @@ to the earlier remote-control subset; it does not expose Rust RPC, model secrets
 or arbitrary Electron IPC. Native plugin admission requires Desktop-owned
 Host/package consent and retains the SSH account trust boundary.
 
-[Spec 18](../07-plugins/18-workspace-execution.md) defines schemas, ownership,
+[Spec 20](../07-plugins/20-workspace-execution.md) defines schemas, ownership,
 limits, package compatibility, cancellation, file resources and no-replay behavior.
-See [ADR 0340](../../adr/0340-workspace-plugin-execution.md).
+See [ADR 0349](../../adr/0349-workspace-plugin-execution.md).

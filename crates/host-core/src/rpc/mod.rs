@@ -1,19 +1,45 @@
+mod background_continuations;
+mod background_jobs;
+mod computer_rpc;
 mod config_sync_rpc;
+mod file_batches;
 mod gen_ui;
+mod market_browse_rpc;
 mod modes_rpc;
 mod personal_todos;
 mod plugin_reviews_rpc;
 mod remote_tools;
+mod review_actions_rpc;
 mod scheduled_rpc;
+mod scheduled_settings;
 mod scheduled_tools;
+mod session_configuration;
+mod session_display;
+mod session_turn_admission;
 mod todos;
 mod window_corner_rpc;
+mod window_owner;
+mod window_snap_rpc;
 mod worktree_rpc;
 
 #[cfg(test)]
+mod session_mode_create_tests;
+
+#[cfg(test)]
+mod session_mode_migration_tests;
+
+#[cfg(test)]
+mod market_browse_rpc_tests;
+#[cfg(test)]
 mod plugin_reviews_rpc_tests;
 #[cfg(test)]
+mod review_rpc_tests;
+#[cfg(test)]
+mod turn_permission_tests;
+#[cfg(test)]
 mod visualization_tests;
+#[cfg(test)]
+mod write_scope_tests;
 
 use std::io::{self, BufRead, BufReader as StdBufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -42,6 +68,7 @@ use crate::sessions::{self, UiMessage};
 use crate::state::{AppState, HOST_VERSION, PROTOCOL_VERSION};
 use crate::tools::{self, ToolsExecuteParams};
 use crate::transcripts::{self, CompactionRecord};
+use crate::turn_permissions;
 use crate::turn_queue;
 use crate::visualizations;
 use crate::workspace::{self, ContainedRoots, ToolRoot};
@@ -85,6 +112,25 @@ struct CacheModelsParams {
     complete: bool,
     provider_id: String,
     models: Vec<DiscoveredModelInput>,
+    endpoint: Option<ModelDiscoveryEndpoint>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelDiscoveryEndpoint {
+    base_url: String,
+    api_style: String,
+}
+
+impl ModelDiscoveryEndpoint {
+    fn matches(&self, db: &crate::db::Database, provider_id: &str) -> rusqlite::Result<bool> {
+        db.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM providers WHERE id = ?1
+             AND COALESCE(base_url, '') = ?2 AND COALESCE(api_style, '') = ?3)",
+            rusqlite::params![provider_id, self.base_url, self.api_style],
+            |row| row.get(0),
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -719,12 +765,28 @@ fn plugin_session_rpc_err(error: impl ToString) -> JsonRpcError {
         .unwrap_or_else(|| "INTERNAL".to_string());
     let rpc_code = match code.as_str() {
         "INVALID_PARAMS" | "LIMIT_EXCEEDED" => 1002,
+        "PERMISSION_DENIED" => 1003,
         "NOT_FOUND" => 1007,
-        "CONFLICT" => 1008,
+        "CONFLICT" | "TURN_RUNNING" => 1008,
         "RATE_LIMITED" => 1006,
         _ => 1000,
     };
     rpc_err(rpc_code, message, &code)
+}
+
+/// Every `plugin.session.*` arm needs the calling plugin; Electron main is the
+/// only caller that can supply it (ADR 0200).
+fn plugin_session_plugin_id(params: &Value) -> Result<&str, JsonRpcError> {
+    params
+        .get("pluginId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| rpc_err(1002, "pluginId required", "INVALID_PARAMS"))
+}
+
+/// The access scope Electron main resolved from the plugin's grants (ADR 0339).
+/// Host-core holds no permission data, so it enforces exactly what it is handed.
+fn plugin_session_scope(params: &Value) -> Result<plugin_sessions::SessionScope, JsonRpcError> {
+    plugin_sessions::SessionScope::from_params(params).map_err(plugin_session_rpc_err)
 }
 
 /// Optional session `/fast` switch (ADR 0334). Absent or null leaves the
@@ -809,7 +871,7 @@ fn permission_parent_param(params: &Value) -> Result<Option<String>, JsonRpcErro
 /// reaps — so deletion neither blocks on a task settling nor fails with it.
 fn drop_session_side_data(st: &AppState, id: &str) {
     st.background_tasks.stop_session_running(id);
-    scratch::remove_session_dir(&st.data_dir, id);
+    scratch::retire_session_dir(&st.data_dir, id);
     visualizations::remove_session_dir(&st.data_dir, id);
     review::remove_session(&st.data_dir, id);
     st.hashline.drop_session(id);
@@ -1013,6 +1075,26 @@ fn validate_settings_value(value: &Value) -> Result<(), JsonRpcError> {
     let Some(object) = value.as_object() else {
         return Ok(());
     };
+    if object
+        .get("backgroundJobContinuationEnabled")
+        .is_some_and(|value| !value.is_boolean())
+    {
+        return Err(rpc_err(
+            1002,
+            "backgroundJobContinuationEnabled must be a boolean",
+            "INVALID_PARAMS",
+        ));
+    }
+    if object
+        .get("scheduledTasksEnabled")
+        .is_some_and(|enabled| !enabled.is_boolean())
+    {
+        return Err(rpc_err(
+            1002,
+            "scheduledTasksEnabled must be a boolean",
+            "INVALID_PARAMS",
+        ));
+    }
     if let Some(policy) = object.get("networkPolicy").filter(|v| !v.is_null()) {
         let Some(policy) = policy.as_object() else {
             return Err(rpc_err(
@@ -1161,6 +1243,16 @@ fn validate_settings_value(value: &Value) -> Result<(), JsonRpcError> {
                 "INVALID_PARAMS",
             ));
         }
+    }
+    if object
+        .get("foregroundCacheWarmingEnabled")
+        .is_some_and(|value| !value.is_boolean())
+    {
+        return Err(rpc_err(
+            1002,
+            "foregroundCacheWarmingEnabled must be a boolean",
+            "INVALID_PARAMS",
+        ));
     }
     if let Some(threshold_value) = object.get("largePasteThreshold") {
         let Some(threshold) = threshold_value.as_i64() else {
@@ -1940,6 +2032,22 @@ async fn handle_request(
             .map_err(config_sync_rpc_err);
     }
 
+    if method.starts_with("backgroundContinuations.") {
+        return background_continuations::handle(state, method, params).await;
+    }
+
+    if method.starts_with("backgroundJobs.") {
+        return background_jobs::handle(state, method, params).await;
+    }
+
+    if method.starts_with("tools.fileBatch") {
+        return file_batches::handle(state, method, params).await;
+    }
+
+    if method.starts_with("computer.") {
+        return computer_rpc::handle(state, method, params).await;
+    }
+
     if method.starts_with("modes.") {
         return modes_rpc::handle(state, &tx, method, params).await;
     }
@@ -2016,6 +2124,7 @@ async fn handle_request(
             }))
         }
         "window.setNativeCornerPreference" => window_corner_rpc::handle(params),
+        "window.enableNativeSnap" => window_snap_rpc::handle(params),
         "keyboard.setGlobalShortcut" => {
             let binding = params
                 .get("binding")
@@ -2104,11 +2213,46 @@ async fn handle_request(
                 .map(str::to_string)
                 .collect::<Vec<_>>();
             let primary = params.get("primary").and_then(Value::as_str);
-            let st = state.lock().await;
+            let mut st = state.lock().await;
+            // The active project's id survives an explicit relocation while its
+            // stored path changes; detect that to follow it with the workspace.
+            let active_project = match st.workspace.path.as_deref() {
+                Some(path) => st
+                    .db
+                    .project_id_at_path(path)
+                    .and_then(|id| match id {
+                        Some(id) => Ok(st.db.project_path(id)?.map(|path| (id, path))),
+                        None => Ok(None),
+                    })
+                    .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?,
+                None => None,
+            };
             let group = st
                 .db
                 .update_project_group(group_id, name, &folders, primary)
                 .map_err(|e| rpc_err(1002, e.to_string(), "INVALID_PARAMS"))?;
+            if let Some((id, before)) = active_project {
+                let relocated = st
+                    .db
+                    .project_path(id)
+                    .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
+                    .filter(|after| {
+                        after != &before && group.roots.iter().any(|root| &root.path == after)
+                    });
+                if let Some(path) = relocated {
+                    // Mirror `workspace.set`: hashline anchors belong to the old
+                    // root, and the current project id follows the new path.
+                    st.hashline.drop_all();
+                    let ws = st.workspace.set(PathBuf::from(&path));
+                    let pid = st
+                        .db
+                        .ensure_project(&ws.path, true)
+                        .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
+                    st.db
+                        .kv_set("app", "currentProjectId", &json!(pid))
+                        .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
+                }
+            }
             Ok(json!({ "group": group }))
         }
         "project.group.rename" => {
@@ -2217,9 +2361,12 @@ async fn handle_request(
                 .get("path")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| rpc_err(1002, "path required", "INVALID_PARAMS"))?;
-            let path = crate::db::canonical_project_path(path)
-                .ok_or_else(|| rpc_err(1002, "path required", "INVALID_PARAMS"))?;
             let st = state.lock().await;
+            let path = st
+                .db
+                .stored_project_path(path)
+                .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
+                .ok_or_else(|| rpc_err(1002, "path required", "INVALID_PARAMS"))?;
             if crate::scheduled::project::has_running_tasks(&st.db, &path)
                 .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
             {
@@ -2357,6 +2504,24 @@ async fn handle_request(
                 .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
             Ok(json!({ "ok": true }))
         }
+        "review.turns" | "review.changes" | "review.context" | "review.sessionFiles" => {
+            let request = review::query::Request::parse(method, params)
+                .map_err(|error| rpc_err(1002, error.to_string(), "INVALID_PARAMS"))?;
+            let st = state.lock().await;
+            if remote_tools::session_remote_workspace(&st, &request.session_id)?.is_some() {
+                return Err(rpc_err(
+                    1002,
+                    "remote workspace review is unavailable",
+                    "CAPABILITY_UNAVAILABLE",
+                ));
+            }
+            let root = resolve_tool_workspace(&st, &request.session_id)?;
+            review::query::execute(&st.db, method, request, root.as_deref().map(Path::new))
+                .map_err(|error| rpc_err(1000, error.to_string(), "INTERNAL"))
+        }
+        "review.fileTarget" | "review.rollbackFile" => {
+            review_actions_rpc::handle(&state, method, params).await
+        }
         "review.rollback" => {
             let session_id = params
                 .get("sessionId")
@@ -2366,6 +2531,7 @@ async fn handle_request(
                 .get("snapshotId")
                 .and_then(|value| value.as_str())
                 .ok_or_else(|| rpc_err(1002, "snapshotId required", "INVALID_PARAMS"))?;
+            let _rollback_lease = review_actions_rpc::rollback_permit(&state, session_id).await?;
             let st = state.lock().await;
             if remote_tools::session_remote_workspace(&st, session_id)?.is_some() {
                 return Err(rpc_err(
@@ -2375,11 +2541,11 @@ async fn handle_request(
                 ));
             }
             let workspace_root = resolve_tool_workspace(&st, session_id)?;
-            let outcome = review::rollback_change(
-                &st.data_dir,
+            let outcome = review::query::rollback(
+                &st.db,
                 session_id,
                 snapshot_id,
-                workspace_root.as_deref().map(std::path::Path::new),
+                workspace_root.as_deref().map(Path::new),
             )
             .map_err(|error| rpc_err(1000, error.to_string(), "INTERNAL"))?;
             if matches!(outcome.status, "rolledBack" | "alreadyRolledBack") {
@@ -2456,6 +2622,13 @@ async fn handle_request(
             st.db
                 .set_setting("app", &settings)
                 .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
+            if settings
+                .get("backgroundJobContinuationEnabled")
+                .and_then(Value::as_bool)
+                != Some(true)
+            {
+                st.background_tasks.cancel_continuations(None, None, None);
+            }
             // Keep the marketplace channel in memory aligned with settings.
             // Legacy source values are ignored, so this remains the official
             // channel; the renderer owns remote refresh timing.
@@ -2617,7 +2790,18 @@ async fn handle_request(
         }
         "providers.listModels" => {
             let provider_id = params.get("providerId").and_then(|v| v.as_str());
+            let endpoint: Option<ModelDiscoveryEndpoint> =
+                serde_json::from_value(params.get("endpoint").cloned().unwrap_or(Value::Null))
+                    .map_err(|e| rpc_err(1002, e.to_string(), "INVALID_PARAMS"))?;
             let st = state.lock().await;
+            if let Some(endpoint) = endpoint {
+                if !endpoint
+                    .matches(&st.db, provider_id.unwrap_or_default())
+                    .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
+                {
+                    return Ok(json!({ "models": [] }));
+                }
+            }
             let models = providers::list_models(&st.db, provider_id)
                 .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
             Ok(json!({ "models": models }))
@@ -2626,6 +2810,14 @@ async fn handle_request(
             let input: CacheModelsParams = serde_json::from_value(params)
                 .map_err(|e| rpc_err(1002, e.to_string(), "INVALID_PARAMS"))?;
             let st = state.lock().await;
+            if let Some(endpoint) = input.endpoint {
+                if !endpoint
+                    .matches(&st.db, &input.provider_id)
+                    .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
+                {
+                    return Ok(json!({ "cached": 0, "models": [] }));
+                }
+            }
             let cached = providers::cache_discovered_models(
                 &st.db,
                 &input.provider_id,
@@ -2692,16 +2884,17 @@ async fn handle_request(
             if let Some(project) = isolated_project.as_deref() {
                 worktree_rpc::ensure_local_project(&st.db, project)?;
             }
+            // A child started during a ceiling-bound parent turn starts no broader.
             let permission_mode = if let Some(parent_id) = permission_parent {
                 Some(
-                    sessions::session_permission_mode(&st.db, &parent_id)
+                    turn_permissions::inherited_mode(&st.db, &parent_id)
                         .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
                         .ok_or_else(|| rpc_err(1007, "parent session not found", "NOT_FOUND"))?,
                 )
             } else {
                 None
             };
-            let session = sessions::create_session_with_options(
+            let session = sessions::create_session_with_mode_snapshot(
                 &st.db,
                 sessions::SessionCreateOptions {
                     title: params
@@ -2728,8 +2921,9 @@ async fn handle_request(
                     permission_mode,
                     fast_mode,
                 },
+                params.get("modeSnapshot"),
             )
-            .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
+            .map_err(modes_rpc::error)?;
             let Some(project) = isolated_project else {
                 let session = remote_tools::decorate_session(
                     &st.db,
@@ -2781,12 +2975,18 @@ async fn handle_request(
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .ok_or_else(|| rpc_err(1002, "sessionId required", "INVALID_PARAMS"))?;
-            let project_path = params
-                .get("projectPath")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| rpc_err(1002, "projectPath required", "INVALID_PARAMS"))?;
+            // An explicit `null` detaches the session from its project; a
+            // missing key or a blank string remains a caller error.
+            let project_path = match params.get("projectPath") {
+                Some(Value::Null) => None,
+                value => Some(
+                    value
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| rpc_err(1002, "projectPath required", "INVALID_PARAMS"))?,
+                ),
+            };
             let st = state.lock().await;
             // An isolated session's worktree belongs to its project's repository.
             let isolated = crate::session_worktrees::registry::for_owner(&st.db, session_id, None)
@@ -2869,8 +3069,7 @@ async fn handle_request(
             .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
             let session = remote_tools::decorate_session(
                 &st.db,
-                serde_json::to_value(session)
-                    .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?,
+                session_display::serialize(&st.db, session)?,
             )?;
             Ok(json!({ "session": session }))
         }
@@ -2891,51 +3090,7 @@ async fn handle_request(
             todos::get_from(&st, session_id)
         }
 
-        "session.configure" => {
-            let id = params
-                .get("id")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| rpc_err(1002, "id required", "INVALID_PARAMS"))?;
-            let mode = params
-                .get("mode")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| rpc_err(1002, "mode required", "INVALID_PARAMS"))?;
-            let thinking_level = thinking_level_param(&params)?;
-            let fast_mode = fast_mode_param(&params)?;
-            let st = state.lock().await;
-            let prepared = modes_rpc::prepare_configure(&st, id, mode, &params)?;
-            let session = sessions::configure_session_with_mode_snapshot(
-                &st.db,
-                id,
-                mode,
-                params.get("providerId").and_then(|v| v.as_str()),
-                params.get("modelId").and_then(|v| v.as_str()),
-                thinking_level.as_deref(),
-                params.get("permissionMode").and_then(|v| v.as_str()),
-                fast_mode,
-                prepared.snapshot_hash(),
-            )
-            .map_err(|e| {
-                let message = e.to_string();
-                if message.starts_with("PLAN_") {
-                    plan_rpc_err(message)
-                } else {
-                    rpc_err(1002, message, "INVALID_PARAMS")
-                }
-            })?
-            .ok_or_else(|| rpc_err(1007, "session not found", "NOT_FOUND"))?;
-            let paused_run = modes_rpc::finish_configure(&st, prepared)?;
-            let session = remote_tools::decorate_session(
-                &st.db,
-                serde_json::to_value(session)
-                    .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?,
-            )?;
-            drop(st);
-            if let Some(run) = paused_run {
-                modes_rpc::notify(&tx, &run).await;
-            }
-            Ok(json!({ "session": session }))
-        }
+        "session.configure" => session_configuration::configure(&state, &tx, params).await,
         "session.delete" => {
             let id = params
                 .get("id")
@@ -3003,9 +3158,14 @@ async fn handle_request(
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
             let st = state.lock().await;
-            sessions::append_message(&st.db, session_id, &message, turn_id.as_deref())
-                .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
-            Ok(json!({ "ok": true }))
+            let inserted_user_message_id = sessions::append_message_with_receipt(
+                &st.db,
+                session_id,
+                &message,
+                turn_id.as_deref(),
+            )
+            .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
+            Ok(json!({ "ok": true, "insertedUserMessageId": inserted_user_message_id }))
         }
         "session.saveInflightMessage" => {
             let session_id = params
@@ -3324,66 +3484,86 @@ async fn handle_request(
             Ok(result)
         }
         "plugin.session.list" => {
-            let plugin_id = params
-                .get("pluginId")
-                .and_then(Value::as_str)
-                .ok_or_else(|| rpc_err(1002, "pluginId required", "INVALID_PARAMS"))?;
+            let plugin_id = plugin_session_plugin_id(&params)?;
+            let scope = plugin_session_scope(&params)?;
             let st = state.lock().await;
-            plugin_sessions::list(&st.db, plugin_id, &params).map_err(plugin_session_rpc_err)
+            plugin_sessions::list(&st.db, plugin_id, scope, &params).map_err(plugin_session_rpc_err)
         }
         "plugin.session.get" => {
-            let plugin_id = params
-                .get("pluginId")
-                .and_then(Value::as_str)
-                .ok_or_else(|| rpc_err(1002, "pluginId required", "INVALID_PARAMS"))?;
+            let plugin_id = plugin_session_plugin_id(&params)?;
+            let scope = plugin_session_scope(&params)?;
             let st = state.lock().await;
-            plugin_sessions::get(&st.db, plugin_id, &params).map_err(plugin_session_rpc_err)
+            plugin_sessions::get(&st.db, plugin_id, scope, &params).map_err(plugin_session_rpc_err)
         }
         "plugin.session.listMessages" => {
-            let plugin_id = params
-                .get("pluginId")
-                .and_then(Value::as_str)
-                .ok_or_else(|| rpc_err(1002, "pluginId required", "INVALID_PARAMS"))?;
+            let plugin_id = plugin_session_plugin_id(&params)?;
+            let scope = plugin_session_scope(&params)?;
             let st = state.lock().await;
-            plugin_sessions::list_messages(&st.db, plugin_id, &params)
+            plugin_sessions::list_messages(&st.db, plugin_id, scope, &params)
                 .map_err(plugin_session_rpc_err)
         }
         "plugin.session.autoTitleContext" => {
-            let plugin_id = params
-                .get("pluginId")
-                .and_then(Value::as_str)
-                .ok_or_else(|| rpc_err(1002, "pluginId required", "INVALID_PARAMS"))?;
+            let plugin_id = plugin_session_plugin_id(&params)?;
             let st = state.lock().await;
             plugin_sessions::auto_title_context(&st.db, plugin_id, &params)
                 .map_err(plugin_session_rpc_err)
         }
         "plugin.session.setAutoTitle" => {
-            let plugin_id = params
-                .get("pluginId")
-                .and_then(Value::as_str)
-                .ok_or_else(|| rpc_err(1002, "pluginId required", "INVALID_PARAMS"))?;
+            let plugin_id = plugin_session_plugin_id(&params)?;
             let st = state.lock().await;
             plugin_sessions::set_auto_title(&st.db, plugin_id, &params)
                 .map_err(plugin_session_rpc_err)
         }
         "plugin.session.rename" => {
-            let plugin_id = params
-                .get("pluginId")
-                .and_then(Value::as_str)
-                .ok_or_else(|| rpc_err(1002, "pluginId required", "INVALID_PARAMS"))?;
+            let plugin_id = plugin_session_plugin_id(&params)?;
+            let scope = plugin_session_scope(&params)?;
             let st = state.lock().await;
-            plugin_sessions::rename(&st.db, plugin_id, &params).map_err(plugin_session_rpc_err)
+            plugin_sessions::rename(&st.db, plugin_id, scope, &params)
+                .map_err(plugin_session_rpc_err)
         }
         "plugin.session.delete" => {
-            let plugin_id = params
-                .get("pluginId")
-                .and_then(Value::as_str)
-                .ok_or_else(|| rpc_err(1002, "pluginId required", "INVALID_PARAMS"))?;
+            let plugin_id = plugin_session_plugin_id(&params)?;
+            let scope = plugin_session_scope(&params)?;
             let mut st = state.lock().await;
+            // Ownership no longer bounds the target under `.all`, so the
+            // frequency brake is what stays (ADR 0339 §5).
             if !st.allow_plugin_delete(plugin_id) {
                 return Err(rpc_err(1006, "plugin delete rate exceeded", "RATE_LIMITED"));
             }
-            plugin_sessions::delete(&st.db, plugin_id, &params).map_err(plugin_session_rpc_err)
+            plugin_sessions::delete(&st.db, plugin_id, scope, &params)
+                .map_err(plugin_session_rpc_err)
+        }
+
+        // Message-level writes (ADR 0339). Every arm charges the shared message
+        // write budget before touching a transcript, and host-core itself
+        // refuses a rewrite while a turn owns the session.
+        "plugin.session.appendMessage"
+        | "plugin.session.replaceMessages"
+        | "plugin.session.deleteMessage"
+        | "plugin.session.truncateFrom" => {
+            let plugin_id = plugin_session_plugin_id(&params)?;
+            let scope = plugin_session_scope(&params)?;
+            let mut st = state.lock().await;
+            if !st.allow_plugin_message_write(plugin_id) {
+                return Err(rpc_err(
+                    1006,
+                    "plugin message write rate exceeded",
+                    "RATE_LIMITED",
+                ));
+            }
+            match method {
+                "plugin.session.appendMessage" => {
+                    plugin_sessions::append_message(&st.db, plugin_id, scope, &params)
+                }
+                "plugin.session.replaceMessages" => {
+                    plugin_sessions::replace_messages(&st.db, plugin_id, scope, &params)
+                }
+                "plugin.session.deleteMessage" => {
+                    plugin_sessions::delete_message(&st.db, plugin_id, scope, &params)
+                }
+                _ => plugin_sessions::truncate_from(&st.db, plugin_id, scope, &params),
+            }
+            .map_err(plugin_session_rpc_err)
         }
 
         // Plugin usage is a read-only facts domain: a keyset page of completed
@@ -3409,21 +3589,8 @@ async fn handle_request(
         }
 
         "session.beginTurn" => {
-            let session_id = params
-                .get("sessionId")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| rpc_err(1002, "sessionId required", "INVALID_PARAMS"))?;
             let st = state.lock().await;
-            let provider = params.get("providerId").and_then(Value::as_str);
-            let model = params.get("modelId").and_then(Value::as_str);
-            let turn_id = match params.get("sessionMessageId").and_then(Value::as_str) {
-                Some(message_id) => crate::session_collaboration::begin_turn(
-                    &st.db, session_id, message_id, provider, model,
-                ),
-                None => sessions::begin_turn(&st.db, session_id, provider, model),
-            }
-            .map_err(session_collaboration_rpc_err)?;
-            Ok(json!({ "turnId": turn_id }))
+            session_turn_admission::begin(&st.db, &params)
         }
         "session.recordUsage" => {
             let session_id = params
@@ -3494,7 +3661,7 @@ async fn handle_request(
                 } else if message.starts_with("session not found") {
                     rpc_err(1007, message, "SESSION_NOT_FOUND")
                 } else {
-                    rpc_err(1000, message, "INTERNAL")
+                    session_collaboration_rpc_err(e)
                 }
             })?;
             Ok(json!({ "entry": entry }))
@@ -3664,6 +3831,17 @@ async fn handle_request(
             let hits = sessions::search_messages(&st.db, query, limit)
                 .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
             Ok(json!({ "hits": hits }))
+        }
+
+        "session.usageCost" => {
+            let session_id = params
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| rpc_err(1002, "sessionId required", "INVALID_PARAMS"))?;
+            let st = state.lock().await;
+            sessions::session_usage_cost(&st.db, session_id)
+                .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))
         }
 
         "stats.getTokenUsageHistory" => {
@@ -4022,8 +4200,11 @@ async fn handle_request(
 
         "tools.list" => {
             let mut definitions = tools::builtin_tool_defs();
-            if let Some(items) = definitions.as_array_mut() {
-                items.extend(scheduled_tools::definitions());
+            let st = state.lock().await;
+            if scheduled_settings::enabled(&st)? {
+                if let Some(items) = definitions.as_array_mut() {
+                    items.extend(scheduled_tools::definitions());
+                }
             }
             Ok(json!({ "tools": definitions }))
         }
@@ -4057,7 +4238,9 @@ async fn handle_request(
                 .get("id")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| rpc_err(1002, "id required", "INVALID_PARAMS"))?;
-            let st = state.lock().await;
+            let mut st = state.lock().await;
+            st.background_tasks
+                .cancel_continuations(None, None, Some(id));
             // Signalling is enough: the supervisor kills the tree, records the
             // terminal state, and bumps the change counter, which fans out the
             // `backgroundTasks.changed` notification for this same task.
@@ -4070,6 +4253,73 @@ async fn handle_request(
             let call_started = std::time::Instant::now();
             let p: ToolsExecuteParams = serde_json::from_value(params.clone())
                 .map_err(|e| rpc_err(1002, e.to_string(), "INVALID_PARAMS"))?;
+            if p.write_scope.is_some() && !crate::file_resources::is_write(&p.tool_name) {
+                return Err(rpc_err(
+                    1002,
+                    "writeScope is only valid on Write and Edit",
+                    "INVALID_PARAMS",
+                ));
+            }
+            let workspace_only = p.tool_name == "Read" && p.workspace_only;
+            let _pending_file_call = if let Some(ticket) = p.file_batch_ticket.as_deref() {
+                Some(
+                    state
+                        .lock()
+                        .await
+                        .tool_budget
+                        .begin_file_call(
+                            ticket,
+                            &p.session_id,
+                            p.delegation_id.as_deref(),
+                            &p.tool_call_id,
+                            &p.tool_name,
+                            &p.args,
+                        )
+                        .map_err(|e| rpc_err(1002, e, "INVALID_PARAMS"))?,
+                )
+            } else {
+                None
+            };
+            let notify_on_exit = p.tool_name == "Bash"
+                && p.args.get("notifyOnExit").and_then(Value::as_bool) == Some(true);
+            if p.tool_name == "Bash"
+                && p.args
+                    .get("notifyOnExit")
+                    .is_some_and(|value| !value.is_boolean())
+            {
+                return Err(rpc_err(
+                    1002,
+                    "notifyOnExit must be a boolean",
+                    "INVALID_PARAMS",
+                ));
+            }
+            if notify_on_exit {
+                let st = state.lock().await;
+                if p.tool_name != "Bash"
+                    || !p.run_in_background
+                    || p.delegation_id.is_some()
+                    || p.permission_scope.is_some()
+                    || sessions::tool_policy(&st.db, &p.session_id)
+                        .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
+                        != Some(sessions::ToolPolicy::Agent)
+                    || remote_tools::session_remote_workspace(&st, &p.session_id)?.is_some()
+                {
+                    return Err(rpc_err(
+                        1001,
+                        "notifyOnExit requires a local parent Agent background Bash job",
+                        "PERMISSION_DENIED",
+                    ));
+                }
+                let turn_id = p.turn_id.as_deref().ok_or_else(|| {
+                    rpc_err(1002, "notifyOnExit requires a turn", "INVALID_PARAMS")
+                })?;
+                background_tasks::continuations::authorize_registration(
+                    &st,
+                    &p.session_id,
+                    turn_id,
+                )
+                .map_err(|(code, message)| rpc_err(1001, message, &code))?;
+            }
             let execution_timeout_ms = tools::effective_timeout_ms(&p.tool_name, p.timeout_ms);
 
             let remote_workspace = {
@@ -4143,6 +4393,11 @@ async fn handle_request(
                 authorization
             };
             let durable_mode = authorization.mode.clone();
+            // The current relay does not negotiate scoped-write enforcement with
+            // the remote Host. Never forward the mutation without its boundary.
+            if p.write_scope.is_some() && remote_workspace.is_some() {
+                return Err(remote_tools::unsupported_write_scope());
+            }
 
             // Register before permission evaluation so tools.abort can cancel
             // an approval wait even when the tool does not own a process.
@@ -4195,60 +4450,29 @@ async fn handle_request(
                     if st.shutting_down {
                         return Err(rpc_err(1001, "host is shutting down", "HOST_SHUTTING_DOWN"));
                     }
-                    // Effective permission mode (D115): per-session override
-                    // unless it is `inherit`, then the global settings default,
-                    // then `ask`. A subagent's tool call carries its own scope
-                    // (ADR 0089), which resolves the call under that mode
-                    // instead; external-path gating and the contract modes'
-                    // hard deny are untouched by the override.
-                    let session_pm = sessions::session_permission_mode(&st.db, &p.session_id)
-                        .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
-                        .filter(|m| m != "inherit");
-                    let effective_pm = match session_pm {
-                        Some(m) => m,
-                        None => st
-                            .db
-                            .get_setting("app")
-                            .ok()
-                            .flatten()
-                            .and_then(|s| {
-                                s.get("defaultPermissionMode")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::to_string)
-                            })
-                            .filter(|m| sessions::is_valid_permission_mode(m) && m != "inherit")
-                            .unwrap_or_else(|| "ask".to_string()),
-                    };
-                    let effective_pm = match p.permission_scope.as_deref() {
-                        Some(scope)
-                            if sessions::is_valid_permission_mode(scope) && scope != "inherit" =>
-                        {
-                            scope.to_string()
-                        }
-                        _ => effective_pm,
-                    };
-                    let effective_pm = authorization.cap_permission_mode(effective_pm);
-                    // Resolve the tool root from the persisted session instead of
-                    // the mutable global workspace. This keeps background turns
-                    // isolated when the renderer switches between project tabs.
-                    // The session's project remains the containment root for all
-                    // known sessions.
-                    let ws = match crate::session_worktrees::delegate::tool_root(
+                    // Effective permission mode (D115): the session mode, or a
+                    // subagent's own scope (ADR 0089), then the ceiling of the
+                    // turn the call belongs to. External-path gating and the
+                    // contract modes' hard deny are untouched by either.
+                    let effective_pm = turn_permissions::effective_tool_mode(
                         &st.db,
                         &p.session_id,
-                        p.delegation_id.as_deref(),
+                        p.turn_id.as_deref(),
+                        p.permission_scope.as_deref(),
+                        &authorization,
                     )
-                    .map_err(worktree_rpc::to_rpc)?
-                    {
-                        Some(root) => Some(root.to_string_lossy().into_owned()),
-                        None => resolve_tool_workspace_for_call(&st, &p.session_id, &p.args)?,
-                    };
+                    .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
+                    let (ws, _) = file_batches::resolve_root(&st, &p)?;
                     let scratch = scratch::session_dir(&st.data_dir, &p.session_id);
-                    let contained_roots = local_contained_roots(
-                        &st.data_dir,
-                        &p.session_id,
-                        remote_workspace.is_some(),
-                    );
+                    let contained_roots = if workspace_only {
+                        ContainedRoots::new()
+                    } else {
+                        local_contained_roots(
+                            &st.data_dir,
+                            &p.session_id,
+                            remote_workspace.is_some(),
+                        )
+                    };
                     let external_path_permission = if remote_workspace.is_some() {
                         remote_tools::requires_external_permission(
                             ws.as_deref(),
@@ -4263,6 +4487,18 @@ async fn handle_request(
                             &p.args,
                         )
                     };
+                    if workspace_only
+                        && (remote_workspace.is_some()
+                            || ws.is_none()
+                            || ws.as_deref().map(Path::new) == scratch.as_deref()
+                            || external_path_permission)
+                    {
+                        return Err(rpc_err(
+                            1003,
+                            "File line references require a local project path",
+                            "PATH_OUTSIDE_WORKSPACE",
+                        ));
+                    }
                     let mut auto = st
                         .permissions
                         .evaluate_auto_with_permission_mode_and_risk_and_path(
@@ -4323,6 +4559,7 @@ async fn handle_request(
                         let (req, rx) = st.permissions.create_request_with_risk_and_shell(
                             crate::permissions::PermissionRequestParams {
                                 session_id: &p.session_id,
+                                turn_id: p.turn_id.as_deref(),
                                 tool_call_id: &p.tool_call_id,
                                 tool_name: &p.tool_name,
                                 args_preview: p.args.clone(),
@@ -4356,19 +4593,7 @@ async fn handle_request(
                 }
                 if !cancelled {
                     if let Some(req) = request_opt {
-                        let mut permission_params = json!({
-                            "requestId": req.request_id,
-                            "sessionId": req.session_id,
-                            "toolCallId": req.tool_call_id,
-                            "toolName": req.tool_name,
-                            "risk": req.risk,
-                            "argsPreview": req.args_preview,
-                            "reason": req.reason
-                        });
-                        if let Some(shell_id) = req.command_shell_id.as_deref() {
-                            permission_params["commandShellId"] = json!(shell_id);
-                        }
-                        emit_notification(&tx, "permissions.request", permission_params).await;
+                        emit_notification(&tx, "permissions.request", json!(req)).await;
                         tracing::info!(
                             request_id = %req.request_id,
                             tool = %req.tool_name,
@@ -4468,7 +4693,9 @@ async fn handle_request(
                     return Ok(denied_result);
                 }
 
-                if matches!(final_decision, PermissionDecision::AllowSession) {
+                if p.write_scope.is_none()
+                    && matches!(final_decision, PermissionDecision::AllowSession)
+                {
                     let mut st = state.lock().await;
                     st.session_grants
                         .entry(p.session_id.clone())
@@ -4483,20 +4710,55 @@ async fn handle_request(
                 // stopped while its session's worktree is held for a merge.
                 let (tool_budget, own_worktree) = {
                     let st = state.lock().await;
-                    let own = matches!(
-                        crate::session_worktrees::delegate::tool_root(
-                            &st.db,
-                            &p.session_id,
-                            p.delegation_id.as_deref(),
-                        ),
-                        Ok(Some(_))
-                    );
+                    let own = if remote_workspace.is_none()
+                        && crate::file_resources::is_file_tool(&p.tool_name)
+                    {
+                        file_batches::verify_root(&st, &p, workspace_path.as_deref())?
+                    } else {
+                        matches!(
+                            crate::session_worktrees::delegate::tool_root(
+                                &st.db,
+                                &p.session_id,
+                                p.delegation_id.as_deref(),
+                            ),
+                            Ok(Some(_))
+                        )
+                    };
                     (st.tool_budget.clone(), own)
+                };
+                let file_resources = if remote_workspace.is_none()
+                    && crate::file_resources::is_file_tool(&p.tool_name)
+                {
+                    let root = workspace_path.clone().map(PathBuf::from);
+                    let roots = {
+                        let st = state.lock().await;
+                        local_contained_roots(&st.data_dir, &p.session_id, false)
+                    };
+                    let name = p.tool_name.clone();
+                    let args = p.args.clone();
+                    Some(
+                        tokio::task::spawn_blocking(move || {
+                            crate::file_resources::FileResources::resolve(
+                                root.as_deref(),
+                                &roots,
+                                &name,
+                                &args,
+                                external_path_permission,
+                            )
+                        })
+                        .await
+                        .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?,
+                    )
+                } else {
+                    None
                 };
                 let mut admission_cancellation = cancellation_receiver.clone();
                 let admitted = tokio::select! {
                     result = async {
-                        if own_worktree {
+                        if let Some(resources) = &file_resources {
+                            tool_budget.acquire_files(&p.session_id, &p.tool_name, own_worktree,
+                                resources.clone(), p.file_batch_ticket.clone()).await
+                        } else if own_worktree {
                             tool_budget
                                 .acquire_in_own_worktree(&p.session_id, &p.tool_name)
                                 .await
@@ -4509,8 +4771,8 @@ async fn handle_request(
                             .map_err(|error| rpc_err(1000, error.to_string(), "INTERNAL"));
                     }
                 };
-                let _tool_permit = match admitted {
-                    Ok(permit) => permit,
+                let tool_permit = match admitted {
+                    Ok(permit) => Arc::new(permit),
                     Err(error) => {
                         tracing::warn!(
                             tool = %p.tool_name,
@@ -4538,6 +4800,40 @@ async fn handle_request(
                 };
 
                 let ws_path = workspace_path.map(PathBuf::from);
+                tracing::debug!(tool = %p.tool_name, admission_wait_ms = tool_permit.wait_ms,
+                    initial_wait_reason = tool_permit.initial_wait_reason, "tool admitted");
+                if let Some(resources) = &file_resources {
+                    let roots = {
+                        let st = state.lock().await;
+                        file_batches::verify_root(
+                            &st,
+                            &p,
+                            ws_path.as_deref().and_then(Path::to_str),
+                        )?;
+                        if p.write_scope.is_some()
+                            && crate::mode_runs::authorization(&st.db, &p.session_id)
+                                .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
+                                .as_ref()
+                                != Some(&authorization)
+                        {
+                            return Err(rpc_err(
+                                1002,
+                                "Session mode changed before the scoped write ran",
+                                "TOOL_CONTEXT_CHANGED",
+                            ));
+                        }
+                        local_contained_roots(&st.data_dir, &p.session_id, false)
+                    };
+                    resources
+                        .validate(
+                            ws_path.as_deref(),
+                            &roots,
+                            &p.tool_name,
+                            &p.args,
+                            external_path_permission,
+                        )
+                        .map_err(|e| rpc_err(1000, e, "TOOL_FAILED"))?;
+                }
                 let (data_dir, hashline_store, worktree_env) = {
                     let st = state.lock().await;
                     (
@@ -4550,6 +4846,22 @@ async fn handle_request(
                         ),
                     )
                 };
+                let write_scope = p
+                    .write_scope
+                    .as_ref()
+                    .map(|scope| {
+                        ws_path
+                            .as_deref()
+                            .and_then(|root| scope.bind(root))
+                            .ok_or_else(|| {
+                                rpc_err(
+                                    1003,
+                                    "Cannot verify the local workspace for this write scope",
+                                    "WRITE_SCOPE_UNAVAILABLE",
+                                )
+                            })
+                    })
+                    .transpose()?;
                 let hashline_ctx = tools::HashlineContext {
                     session_id: p.session_id.as_str(),
                     store: &hashline_store,
@@ -4560,7 +4872,20 @@ async fn handle_request(
                 } else {
                     visualizations::session_dir(&data_dir, &p.session_id)
                 };
-                let pending_review = if remote_workspace.is_some() {
+                let review_roots = if write_scope.is_some() {
+                    ContainedRoots::new()
+                } else {
+                    local_contained_roots(&data_dir, &p.session_id, false)
+                };
+                let pending_review = if remote_workspace.is_some()
+                    || write_scope.as_ref().is_some_and(|scope| {
+                        !tools::can_review_scoped_write(
+                            ws_path.as_deref(),
+                            &review_roots,
+                            &p.args,
+                            scope,
+                        )
+                    }) {
                     None
                 } else {
                     review::prepare_change(
@@ -4568,9 +4893,10 @@ async fn handle_request(
                         &p.session_id,
                         &p.tool_call_id,
                         ws_path.as_deref(),
-                        &local_contained_roots(&data_dir, &p.session_id, false),
+                        &review_roots,
                         &p.tool_name,
                         &p.args,
+                        write_scope.is_none() && external_path_permission,
                     )
                     .unwrap_or_else(|error| {
                         tracing::warn!(
@@ -4642,6 +4968,17 @@ async fn handle_request(
                         output_tx: Some(tx.clone()),
                         extra_env: worktree_env.clone(),
                         run_in_background: p.run_in_background,
+                        yield_after_initial_wait: p.yield_after_initial_wait
+                            && p.turn_id.is_some()
+                            && p.delegation_id.is_none()
+                            && p.permission_scope.is_none()
+                            && p.mode_gate.is_none()
+                            && remote_workspace.is_none(),
+                        continuation_turn_id: if notify_on_exit {
+                            p.turn_id.clone()
+                        } else {
+                            None
+                        },
                         app_state: Some(state.clone()),
                     });
                 }
@@ -4675,18 +5012,23 @@ async fn handle_request(
                     )
                     .await
                 } else {
-                    let execute = tools::execute_tool_with_path_access(
+                    let execute = tools::execute_tool_with_file_lease(
                         ws_path.as_deref(),
-                        scratch_path.as_deref(),
+                        scratch_path.as_deref().filter(|_| !workspace_only),
                         &p.tool_name,
                         &p.args,
                         tools::ToolExecutionOptions {
                             timeout_ms: execution_timeout_ms,
                             bash_options,
-                            allow_external_paths: external_path_permission,
+                            allow_external_paths: external_path_permission && !workspace_only,
                             hashline: Some(hashline_ctx),
-                            visualization_root: visualization_path.as_deref(),
+                            visualization_root: visualization_path
+                                .as_deref()
+                                .filter(|_| !workspace_only),
+                            write_scope,
                         },
+                        Some(tool_permit.clone()),
+                        file_resources.clone(),
                     );
                     if matches!(p.tool_name.as_str(), "Read" | "Glob" | "Grep") {
                         let mut read_cancellation = cancellation_receiver.clone();
@@ -4744,7 +5086,19 @@ async fn handle_request(
                     .await;
                 }
 
-                let st = state.lock().await;
+                let mut st = state.lock().await;
+                // A request rejected by its one-shot boundary cannot leave
+                // behind a session-wide grant. Explicit approvals for writes
+                // that landed still follow the ordinary permission contract.
+                if p.write_scope.is_some()
+                    && result.ok
+                    && matches!(final_decision, PermissionDecision::AllowSession)
+                {
+                    st.session_grants
+                        .entry(p.session_id.clone())
+                        .or_default()
+                        .push(p.tool_name.clone());
+                }
                 // Scratch files are temp by definition: keep them out of the
                 // artifacts table so the work panel file list only shows
                 // workspace deliverables (D114).
@@ -4789,6 +5143,8 @@ async fn handle_request(
                     "errorCode": result.error_code,
                     "prompted": prompted,
                     "permissionWaitMs": permission_wait_ms,
+                    "admissionWaitMs": tool_permit.wait_ms,
+                    "admissionInitialWaitReason": tool_permit.initial_wait_reason,
                     "overheadMs": overhead_ms,
                     "totalMs": total_ms
                 });
@@ -4878,27 +5234,14 @@ async fn handle_request(
             else {
                 return Err(rpc_err(1007, "session not found", "SESSION_NOT_FOUND"));
             };
-            let session_pm = sessions::session_permission_mode(&st.db, session_id)
-                .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
-                .filter(|value| value != "inherit");
-            let effective_pm = session_pm
-                .or_else(|| {
-                    st.db
-                        .get_setting("app")
-                        .ok()
-                        .flatten()
-                        .and_then(|settings| {
-                            settings
-                                .get("defaultPermissionMode")
-                                .and_then(|value| value.as_str())
-                                .filter(|value| {
-                                    sessions::is_valid_permission_mode(value) && *value != "inherit"
-                                })
-                                .map(str::to_string)
-                        })
-                })
-                .unwrap_or_else(|| "ask".into());
-            let effective_pm = authorization.cap_permission_mode(effective_pm);
+            let effective_pm = turn_permissions::effective_tool_mode(
+                &st.db,
+                session_id,
+                params.get("turnId").and_then(Value::as_str),
+                None,
+                &authorization,
+            )
+            .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
             let args = params.get("args").cloned().unwrap_or_else(|| json!({}));
             let workspace_path = resolve_tool_workspace_for_call(&st, session_id, &args)?;
             let external_path_permission =
@@ -5559,6 +5902,7 @@ async fn handle_request(
             let meta = st.plugins.refresh_market(force).map_err(plugin_err)?;
             Ok(meta)
         }
+        "market.browse" => market_browse_rpc::browse(&state, params).await,
         "market.search" => {
             let query = params.get("query").and_then(|v| v.as_str());
             let category = params.get("category").and_then(|v| v.as_str());
@@ -6309,6 +6653,167 @@ mod tests {
         .unwrap();
         assert_eq!(updated["group"]["name"], "Adjusted");
         assert_eq!(updated["group"]["roots"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn project_group_update_rpc_relocates_the_active_single_root_workspace() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let old = data_dir.path().join("old");
+        let new = data_dir.path().join("new");
+        fs::create_dir(&old).unwrap();
+        let mut app_state = AppState::open(data_dir.path()).unwrap();
+        app_state.handshook = true;
+        app_state.workspace.set(&old);
+        let state = Arc::new(Mutex::new(app_state));
+        let created = handle_request(
+            state.clone(),
+            "project.group.create",
+            json!({ "name": "Movable", "folders": [old] }),
+            mpsc::unbounded_channel().0,
+        )
+        .await
+        .unwrap();
+        let group_id = created["group"]["id"].as_str().unwrap();
+        fs::rename(&old, &new).unwrap();
+
+        handle_request(
+            state.clone(),
+            "project.group.update",
+            json!({
+                "groupId": group_id,
+                "name": "Movable",
+                "folders": [new],
+                "primary": new,
+            }),
+            mpsc::unbounded_channel().0,
+        )
+        .await
+        .unwrap();
+        let workspace = handle_request(
+            state,
+            "workspace.get",
+            json!({}),
+            mpsc::unbounded_channel().0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            workspace["workspace"]["path"],
+            json!(crate::db::canonical_project_path(&new.to_string_lossy()).unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn project_group_update_rpc_follows_a_two_step_relocation() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let old = data_dir.path().join("old");
+        let new = data_dir.path().join("new");
+        fs::create_dir(&old).unwrap();
+        let mut app_state = AppState::open(data_dir.path()).unwrap();
+        app_state.handshook = true;
+        app_state.workspace.set(&old);
+        let state = Arc::new(Mutex::new(app_state));
+        let send = |method: &'static str, params: Value| {
+            let state = state.clone();
+            async move {
+                handle_request(state, method, params, mpsc::unbounded_channel().0)
+                    .await
+                    .unwrap()
+            }
+        };
+        let created = send(
+            "project.group.create",
+            json!({ "name": "Movable", "folders": [old] }),
+        )
+        .await;
+        let group_id = created["group"]["id"].as_str().unwrap().to_string();
+        let old_path = created["group"]["primaryPath"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        {
+            let st = state.lock().await;
+            crate::sessions::create_session(
+                &st.db,
+                Some("Existing chat".into()),
+                Some("agent".into()),
+                None,
+                None,
+                Some(old_path.clone()),
+            )
+            .unwrap();
+        }
+        fs::rename(&old, &new).unwrap();
+        let new_path = crate::db::canonical_project_path(&new.to_string_lossy()).unwrap();
+
+        send(
+            "project.group.update",
+            json!({
+                "groupId": group_id,
+                "name": "Movable",
+                "folders": [old_path, new],
+                "primary": new,
+            }),
+        )
+        .await;
+        let workspace = send("workspace.get", json!({})).await;
+        assert_eq!(workspace["workspace"]["path"], json!(old_path));
+
+        send(
+            "project.group.update",
+            json!({
+                "groupId": group_id,
+                "name": "Movable",
+                "folders": [new],
+                "primary": new,
+            }),
+        )
+        .await;
+        let workspace = send("workspace.get", json!({})).await;
+        assert_eq!(workspace["workspace"]["path"], json!(new_path));
+    }
+
+    #[tokio::test]
+    async fn project_group_update_rpc_keeps_workspace_when_the_old_folder_exists() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let old = data_dir.path().join("old");
+        let other = data_dir.path().join("other");
+        fs::create_dir(&old).unwrap();
+        fs::create_dir(&other).unwrap();
+        let mut app_state = AppState::open(data_dir.path()).unwrap();
+        app_state.handshook = true;
+        let before = app_state.workspace.set(&old).path;
+        let state = Arc::new(Mutex::new(app_state));
+        let created = handle_request(
+            state.clone(),
+            "project.group.create",
+            json!({ "name": "Swap", "folders": [old] }),
+            mpsc::unbounded_channel().0,
+        )
+        .await
+        .unwrap();
+        handle_request(
+            state.clone(),
+            "project.group.update",
+            json!({
+                "groupId": created["group"]["id"],
+                "name": "Swap",
+                "folders": [other],
+                "primary": other,
+            }),
+            mpsc::unbounded_channel().0,
+        )
+        .await
+        .unwrap();
+        let workspace = handle_request(
+            state,
+            "workspace.get",
+            json!({}),
+            mpsc::unbounded_channel().0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(workspace["workspace"]["path"], json!(before));
     }
 
     #[tokio::test]
@@ -7319,6 +7824,192 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plugin_session_rpc_serves_all_scope_and_message_writes() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let mut app_state = AppState::open(data_dir.path()).unwrap();
+        app_state.handshook = true;
+        let state = Arc::new(Mutex::new(app_state));
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        // A user-created conversation carries no import origin row, so `.own` can
+        // never reach it and `.all` is the only path (ADR 0339).
+        let session_id = {
+            let st = state.lock().await;
+            sessions::create_session_with_options(
+                &st.db,
+                sessions::SessionCreateOptions {
+                    provider_id: Some("provider".into()),
+                    model_id: Some("model".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .id
+        };
+
+        // `.own` reports the row as missing, which is exactly today's behaviour.
+        let hidden = handle_request(
+            state.clone(),
+            "plugin.session.get",
+            json!({ "pluginId": "plugin.one", "sessionId": session_id }),
+            tx.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(hidden.code, 1007);
+
+        let detail = handle_request(
+            state.clone(),
+            "plugin.session.get",
+            json!({ "pluginId": "plugin.one", "scope": "all", "sessionId": session_id }),
+            tx.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(detail["originKind"], "created");
+        assert_eq!(detail["source"], "desktop");
+        assert_eq!(detail["externalId"], Value::Null);
+        assert_eq!(detail["modelId"], "model");
+
+        // An unknown scope is a client error rather than a silent widening.
+        let unknown = handle_request(
+            state.clone(),
+            "plugin.session.list",
+            json!({ "pluginId": "plugin.one", "scope": "everything" }),
+            tx.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(unknown.code, 1002);
+
+        let appended = handle_request(
+            state.clone(),
+            "plugin.session.appendMessage",
+            json!({
+                "pluginId": "plugin.one",
+                "scope": "all",
+                "sessionId": session_id,
+                "message": {
+                    "role": "user",
+                    "content": "hello from a plugin",
+                    "createdAt": "2026-01-01T00:00:01Z"
+                }
+            }),
+            tx.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(appended["messageId"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()));
+
+        let replaced = handle_request(
+            state.clone(),
+            "plugin.session.replaceMessages",
+            json!({
+                "pluginId": "plugin.one",
+                "scope": "all",
+                "sessionId": session_id,
+                "messages": [
+                    { "role": "user", "content": "rewritten", "createdAt": "2026-01-01T00:00:01Z" },
+                    { "role": "assistant", "content": "reply", "createdAt": "2026-01-01T00:00:02Z" }
+                ]
+            }),
+            tx.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replaced["messageCount"], 2);
+
+        let messages = handle_request(
+            state.clone(),
+            "plugin.session.listMessages",
+            json!({ "pluginId": "plugin.one", "scope": "all", "sessionId": session_id }),
+            tx.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(messages["items"][0]["origin"], "desktop");
+        let ids = messages["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap_or_default().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(ids.len(), 2);
+
+        let deleted = handle_request(
+            state.clone(),
+            "plugin.session.deleteMessage",
+            json!({
+                "pluginId": "plugin.one",
+                "scope": "all",
+                "sessionId": session_id,
+                "messageId": ids[1]
+            }),
+            tx.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(deleted["deleted"], true);
+        assert_eq!(deleted["deletedCount"], 1);
+
+        let truncated = handle_request(
+            state,
+            "plugin.session.truncateFrom",
+            json!({
+                "pluginId": "plugin.one",
+                "scope": "all",
+                "sessionId": session_id,
+                "keepCount": 0
+            }),
+            tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(truncated["keptCount"], 0);
+        assert_eq!(truncated["discardedCount"], 1);
+    }
+
+    #[tokio::test]
+    async fn session_usage_cost_rpc_requires_a_session_and_sums_its_ledger() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let mut app_state = AppState::open(data_dir.path()).unwrap();
+        app_state.handshook = true;
+        let state = Arc::new(Mutex::new(app_state));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let session_id = {
+            let st = state.lock().await;
+            let session = sessions::create_session(&st.db, None, None, None, None, None).unwrap();
+            let turn = sessions::begin_turn(&st.db, &session.id, None, None).unwrap();
+            let usage = json!({"operationId": "op", "usageOrigin": "pi", "providerId": "p",
+                "inputTokens": 3, "outputTokens": 1, "totalTokens": 4, "costStatus": "estimated",
+                "cost": {"input": 0.01, "output": 0.02, "cacheRead": 0, "cacheWrite": 0, "total": 0.03}});
+            sessions::record_usage(&st.db, &session.id, &turn, &usage).unwrap();
+            session.id
+        };
+        for params in [json!({}), json!({ "sessionId": "" })] {
+            let error = handle_request(state.clone(), "session.usageCost", params, tx.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, 1002);
+            assert_eq!(error.data.unwrap()["errorCode"], "INVALID_PARAMS");
+        }
+        let summary = handle_request(
+            state.clone(),
+            "session.usageCost",
+            json!({ "sessionId": session_id }),
+            tx.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary["requestCount"], 1);
+        assert_eq!(summary["providers"][0]["providerId"], "p");
+        assert_eq!(summary["providers"][0]["total"], 0.03);
+        assert_eq!(summary["providers"][0]["reportedRequests"], 0);
+    }
+
+    #[tokio::test]
     async fn plugin_usage_rpc_serves_read_only_fact_rows() {
         let data_dir = tempfile::tempdir().unwrap();
         let mut app_state = AppState::open(data_dir.path()).unwrap();
@@ -7856,6 +8547,7 @@ mod tests {
                 allow_external_paths: false,
                 hashline: None,
                 visualization_root: None,
+                write_scope: None,
             },
         )
         .await;
@@ -7877,6 +8569,7 @@ mod tests {
                 allow_external_paths: false,
                 hashline: None,
                 visualization_root: None,
+                write_scope: None,
             },
         )
         .await;
@@ -10168,6 +10861,51 @@ mod tests {
         .unwrap();
         assert_eq!(auto["ok"], true);
         assert_eq!(auto["content"]["root"], "external");
+
+        let scoped = handle_request(
+            state.clone(),
+            "tools.execute",
+            json!({
+                "sessionId": session.id,
+                "toolCallId": "outside-composer-read",
+                "toolName": "Read",
+                "args": { "path": outside_file.to_string_lossy(), "offset": 0, "limit": 1 },
+                "workspaceOnly": true,
+                "mode": "agent"
+            }),
+            mpsc::unbounded_channel().0,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            scoped.message,
+            "File line references require a local project path"
+        );
+
+        let project_file = project.join("note.txt");
+        fs::write(&project_file, "before\nselected line\nafter\n").unwrap();
+        let scoped = handle_request(
+            state,
+            "tools.execute",
+            json!({
+                "sessionId": session.id,
+                "toolCallId": "inside-composer-read",
+                "toolName": "Read",
+                "args": { "path": project_file.to_string_lossy(), "offset": 1, "limit": 1 },
+                "workspaceOnly": true,
+                "mode": "agent"
+            }),
+            mpsc::unbounded_channel().0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(scoped["ok"], true);
+        let content = scoped["content"]["content"].as_str().unwrap();
+        assert!(content.contains("selected line"), "{content}");
+        assert!(
+            !content.contains("before") && !content.contains("after"),
+            "{content}"
+        );
     }
 
     #[tokio::test]
@@ -10631,22 +11369,27 @@ mod tests {
         .await
         .unwrap();
         let provider_id = created["provider"]["id"].as_str().unwrap();
+        let endpoint = json!({ "baseUrl": "http://localhost:11434/v1", "apiStyle": "" });
 
         let cached = handle_request(
             state.clone(),
             "providers.cacheModels",
             json!({
                 "providerId": provider_id,
+                "endpoint": endpoint,
                 "models": [
                     {
                         "modelId": "model-a",
                         "displayName": "Model A",
-                        "capabilities": ["text"]
+                        "capabilities": ["text"],
+                        "contextWindow": 500000,
+                        "reportedContextWindow": 500000
                     },
                     {
                         "modelId": "model-b",
                         "displayName": "Model B",
-                        "capabilities": ["text", "reasoning"]
+                        "capabilities": ["text", "reasoning"],
+                        "contextWindow": 128000
                     }
                 ]
             }),
@@ -10657,16 +11400,48 @@ mod tests {
         assert_eq!(cached["cached"], 2);
 
         let listed = handle_request(
-            state,
+            state.clone(),
             "providers.listModels",
-            json!({ "providerId": provider_id }),
-            tx,
+            json!({ "providerId": provider_id, "endpoint": endpoint }),
+            tx.clone(),
         )
         .await
         .unwrap();
         assert_eq!(listed["models"].as_array().unwrap().len(), 2);
         assert_eq!(listed["models"][1]["modelId"], "model-b");
         assert_eq!(listed["models"][1]["capabilities"][1], "reasoning");
+        assert_eq!(listed["models"][0]["reportedContextWindow"], 500000);
+        assert_eq!(listed["models"][1]["contextWindow"], 128000);
+        assert!(listed["models"][1].get("reportedContextWindow").is_none());
+
+        handle_request(
+            state.clone(),
+            "providers.update",
+            json!({ "id": provider_id, "baseUrl": "http://localhost:11435/v1" }),
+            tx.clone(),
+        )
+        .await
+        .unwrap();
+        let rejected = handle_request(
+            state.clone(),
+            "providers.cacheModels",
+            json!({ "providerId": provider_id, "endpoint": endpoint, "models": [
+                { "modelId": "stale", "displayName": "Stale", "reportedContextWindow": 500000 }
+            ] }),
+            tx.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rejected["cached"], 0);
+        let stale_read = handle_request(
+            state,
+            "providers.listModels",
+            json!({ "providerId": provider_id, "endpoint": endpoint }),
+            tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stale_read["models"], json!([]));
     }
 
     #[tokio::test]
@@ -10921,6 +11696,20 @@ mod image_generation_settings_tests {
 #[cfg(test)]
 mod update_settings_tests {
     use super::*;
+
+    #[test]
+    fn foreground_cache_warming_settings_require_boolean() {
+        for value in [json!(null), json!("true"), json!(1), json!([]), json!({})] {
+            assert!(
+                validate_settings_value(&json!({"foregroundCacheWarmingEnabled": value})).is_err()
+            );
+        }
+        for enabled in [true, false] {
+            assert!(
+                validate_settings_value(&json!({"foregroundCacheWarmingEnabled": enabled})).is_ok()
+            );
+        }
+    }
 
     #[test]
     fn validates_update_preference_and_reminder_version() {

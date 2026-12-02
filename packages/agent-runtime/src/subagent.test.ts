@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Type } from "typebox";
 import type { AgentEventEnvelope, SubagentDefinition } from "@pi-desktop/shared";
-import { createAssistantMessageEventStream, type Message } from "@earendil-works/pi-ai";
+import {
+  createAssistantMessageEventStream, createFauxCore, fauxAssistantMessage, type Message, type TextContent,
+} from "@earendil-works/pi-ai";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
   composeSubagentSystemPrompt,
@@ -35,14 +37,14 @@ describe("delegate execution policy", () => {
     expect(run.agent.identity).toEqual(DESKTOP_AGENT_IDENTITY);
   });
 
-  it("preserves sequential policy for a same-name dynamic Read", () => {
+  it.each(["Read", "Write", "Edit"])("preserves sequential policy for a same-name dynamic %s", (name) => {
     const { run } = createRun({ tools: [{
-      name: "Read", label: "extension", description: "dynamic", parameters: Type.Object({}),
+      name, label: "extension", description: "dynamic", parameters: Type.Object({}),
       executionMode: "sequential", execute: async () => ({ content: [], details: {} }),
     }] });
     expect(run.agent.state.tools[0].executionMode).toBe("sequential");
   });
-  it("fails closed for mutations and unknown tools even when supplied a parallel hint", () => {
+  it("runs file tools in parallel batches but fails closed for Bash and unknown tools", () => {
     const { run } = createRun({ tools: ["Read", "Glob", "Grep", "Write", "Edit", "Bash", "plugin_unknown"].map((name) => ({
       name, label: name, description: name, parameters: Type.Object({}),
       executionMode: "parallel", execute: async () => ({ content: [], details: {} }),
@@ -50,7 +52,7 @@ describe("delegate execution policy", () => {
     expect(run.agent.toolExecution).toBe("parallel");
     expect(run.agent.state.tools.map((tool: any) => [tool.name, tool.executionMode])).toEqual([
       ["Read", "parallel"], ["Glob", "parallel"], ["Grep", "parallel"],
-      ["Write", "sequential"], ["Edit", "sequential"], ["Bash", "sequential"], ["plugin_unknown", "sequential"],
+      ["Write", "parallel"], ["Edit", "parallel"], ["Bash", "sequential"], ["plugin_unknown", "sequential"],
     ]);
     run.setSystemPrompt("child-only path rules");
     expect(run.agent.state.systemPrompt).toBe("child-only path rules");
@@ -385,6 +387,47 @@ describe("SubagentRun event forwarding", () => {
 
     expect(events).toEqual([]);
     expect(run.turns).toBe(1);
+  });
+
+  it("hands each finished turn's assistant message to onTurnEnd", () => {
+    const onTurnEnd = vi.fn();
+    const { run, events } = createRun({ onTurnEnd });
+    const message = assistantMessage({ content: [] });
+
+    run.handleEvent({ type: "turn_end", message, toolResults: [] });
+
+    expect(onTurnEnd).toHaveBeenCalledExactlyOnceWith(message);
+    expect(events).toEqual([]);
+  });
+});
+
+describe("SubagentRun Responses reports", () => {
+  const commentary: TextContent = {
+    type: "text", text: "I found the dialog.\n",
+    textSignature: JSON.stringify({ v: 1, id: "msg_progress", phase: "commentary" }),
+  };
+
+  function runWithText(...content: TextContent[]) {
+    const { run } = createRun({ provider: { ...provider, apiStyle: "responses" } });
+    const faux = createFauxCore({ api: "openai-responses", provider: provider.id });
+    faux.setResponses([fauxAssistantMessage(content)]);
+    run.agent.streamFunction = faux.streamSimple;
+    return (run as unknown as SubagentRun).run();
+  }
+
+  it("returns only the final answer in the parent's report", async () => {
+    const report = "PermissionDialog.tsx:17 renders the dialog.";
+    const result = await runWithText(commentary, {
+      type: "text", text: report,
+      textSignature: JSON.stringify({ v: 1, id: "msg_report", phase: "final_answer" }),
+    });
+    expect(result).toMatchObject({ status: "completed", report });
+  });
+
+  it("fails without a report when the only text is commentary", async () => {
+    const result = await runWithText(commentary);
+    expect(result).toMatchObject({ status: "failed", error: { code: "SUBAGENT_NO_REPORT" } });
+    expect(result.report).not.toContain(commentary.text.trim());
   });
 });
 

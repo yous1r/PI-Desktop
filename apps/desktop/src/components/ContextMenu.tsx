@@ -28,10 +28,13 @@ import {
   type RefObject,
   type ReactNode,
 } from "react";
-import { portalToBody } from "../lib/portal-visibility";
-import { IconChevronRight } from "./icons";
+import { createPortal } from "react-dom";
+import { portalToBody, visiblePortalContent } from "../lib/portal-visibility";
+import { IconCheck, IconChevronRight } from "./icons";
 import {
   placeContextMenu,
+  placeControlContextMenu,
+  type ContextMenuAnchor,
   type ContextMenuPlacement,
   type ContextMenuPoint,
 } from "../lib/context-menu";
@@ -42,6 +45,8 @@ type ContextMenuAction = {
   id: string;
   label: string;
   icon?: ReactNode;
+  /** Opt-in toggle state, rendered as a trailing check. */
+  checked?: boolean;
   disabled?: boolean;
   /** Destructive item: error ink, and never adjacent to what it undoes. */
   danger?: boolean;
@@ -64,12 +69,16 @@ export type ContextMenuRequest = {
    * correctly unnamed; an unnamed *and* ambiguous menu is the caller's bug.
    */
   label?: string;
+  density?: "compact";
+  /** Opt-in ellipsis/action button alignment; right-click menus remain pointer-based. */
+  anchor?: "bottom-end";
   items: ContextMenuItem[];
 };
 
 export type ContextMenuState = ContextMenuRequest & {
   /** Where the pointer asked for the surface. */
   point: ContextMenuPoint;
+  anchorRect?: ContextMenuAnchor;
   /** Live selection at open time; empty when the caret was collapsed. */
   selection: string;
 };
@@ -169,8 +178,12 @@ export function useContextMenu() {
     Both are applied here so no call site can forget one.
   */
   const openContextMenu = useCallback(
-    (event: ReactMouseEvent<HTMLElement>, request: ContextMenuRequest) => {
-      if (!request.items.length) return;
+    (
+      event: ReactMouseEvent<HTMLElement>,
+      request: ContextMenuRequest,
+      selectionItems?: (selection: string) => ContextMenuItem[],
+    ) => {
+      if (!request.items.length && !selectionItems) return;
       event.preventDefault();
       event.stopPropagation();
       /*
@@ -180,7 +193,12 @@ export function useContextMenu() {
         target, is stored as empty so Copy still falls back.
       */
       const selection = snapshotSelection(event.currentTarget);
-      setState({ ...request, point: pointForEvent(event), selection });
+      const rect = request.anchor ? event.currentTarget.getBoundingClientRect() : undefined;
+      const anchorRect = rect ? { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom } : undefined;
+      const items = selectionItems
+        ? [...request.items, ...selectionItems(selection)]
+        : request.items;
+      if (items.length) setState({ ...request, items, point: pointForEvent(event), anchorRect, selection });
     },
     [],
   );
@@ -190,9 +208,15 @@ export function useContextMenu() {
 export function ContextMenu({
   state,
   onClose,
+  container,
 }: {
   state: ContextMenuState | null;
   onClose: () => void;
+  /**
+   * Portal target. Defaults to `<body>`; a modal `<dialog>` must pass itself,
+   * because content outside the top layer is inert while the dialog is open.
+   */
+  container?: HTMLElement | null;
 }) {
   const menuRef = useRef<HTMLDivElement>(null);
   const submenuRef = useRef<HTMLDivElement>(null);
@@ -212,11 +236,11 @@ export function ContextMenu({
       const menu = menuRef.current;
       if (!menu) return;
       const rect = menu.getBoundingClientRect();
-      const next = placeContextMenu(
-        request.point,
-        { width: rect.width, height: rect.height },
-        { width: window.innerWidth, height: window.innerHeight },
-      );
+      const surface = { width: rect.width, height: rect.height };
+      const viewport = { width: window.innerWidth, height: window.innerHeight };
+      const next = request.anchorRect
+        ? placeControlContextMenu(request.anchorRect, surface, viewport)
+        : placeContextMenu(request.point, surface, viewport);
       setPlacement((previous) =>
         previous && previous.top === next.top && previous.left === next.left
           ? previous
@@ -322,7 +346,7 @@ export function ContextMenu({
     const frame = requestAnimationFrame(() => {
       menuRef.current
         ?.querySelector<HTMLButtonElement>(
-          '[role="menuitem"]:not(:disabled)',
+          '[data-context-menu-root-item]:not(:disabled)',
         )
         ?.focus({ preventScroll: true });
     });
@@ -356,10 +380,11 @@ export function ContextMenu({
 
   if (!state || typeof document === "undefined") return null;
 
-  return portalToBody(
+  return portalToContainer(
+    container,
     <div
       ref={menuRef}
-      className={`context-menu${placement ? " is-open" : ""}`}
+      className={`context-menu${state.density === "compact" ? " is-compact" : ""}${placement ? " is-open" : ""}`}
       role="menu"
       aria-label={state.label}
       onKeyDown={onMenuKeyDown}
@@ -384,7 +409,8 @@ export function ContextMenu({
             <button
               ref={submenuOpen ? submenuTriggerRef : undefined}
               type="button"
-              role="menuitem"
+              role={item.checked === undefined ? "menuitem" : "menuitemcheckbox"}
+              aria-checked={item.checked}
               aria-haspopup={hasSubmenu ? "menu" : undefined}
               aria-expanded={hasSubmenu ? submenuOpen : undefined}
               className={`context-menu-item${item.danger ? " danger" : ""}${hasSubmenu ? " has-submenu" : ""}`}
@@ -422,6 +448,7 @@ export function ContextMenu({
                 </span>
               ) : null}
               <span className="context-menu-label">{item.label}</span>
+              {item.checked !== undefined && <span className="context-menu-check" aria-hidden>{item.checked && <IconCheck size={14} />}</span>}
               {hasSubmenu ? (
                 <span className="context-menu-submenu-chevron" aria-hidden>
                   <IconChevronRight size={14} />
@@ -430,6 +457,7 @@ export function ContextMenu({
             </button>
             {submenuOpen && item.submenu ? (
               <ContextMenuSubmenu
+                compact={state.density === "compact"}
                 anchorRef={submenuTriggerRef}
                 menuRef={submenuRef}
                 label={item.label}
@@ -437,6 +465,7 @@ export function ContextMenu({
                 selection={state.selection}
                 onClose={onClose}
                 onCloseSubmenu={closeSubmenu}
+                container={container}
               />
             ) : null}
           </Fragment>
@@ -454,6 +483,8 @@ function ContextMenuSubmenu({
   selection,
   onClose,
   onCloseSubmenu,
+  compact,
+  container,
 }: {
   anchorRef: RefObject<HTMLButtonElement | null>;
   menuRef: RefObject<HTMLDivElement | null>;
@@ -462,9 +493,10 @@ function ContextMenuSubmenu({
   selection: string;
   onClose: () => void;
   onCloseSubmenu: () => void;
+  compact: boolean;
+  container?: HTMLElement | null;
 }) {
   const [placement, setPlacement] = useState<ContextMenuPlacement | null>(null);
-
   const measure = useCallback(() => {
     const anchor = anchorRef.current?.getBoundingClientRect();
     const menu = menuRef.current;
@@ -526,10 +558,11 @@ function ContextMenuSubmenu({
     buttons[next]?.focus();
   };
 
-  return portalToBody(
+  return portalToContainer(
+    container,
     <div
       ref={menuRef}
-      className={`context-menu context-menu-submenu${placement ? " is-open" : ""}`}
+      className={`context-menu context-menu-submenu${compact ? " is-compact" : ""}${placement ? " is-open" : ""}`}
       role="menu"
       aria-label={label}
       onKeyDown={onMenuKeyDown}
@@ -548,7 +581,8 @@ function ContextMenuSubmenu({
           ) : null}
           <button
             type="button"
-            role="menuitem"
+            role={item.checked === undefined ? "menuitem" : "menuitemcheckbox"}
+            aria-checked={item.checked}
             className={`context-menu-item${item.danger ? " danger" : ""}`}
             data-context-menu-item={item.id}
             data-context-menu-submenu-item
@@ -564,9 +598,14 @@ function ContextMenuSubmenu({
               </span>
             ) : null}
             <span className="context-menu-label">{item.label}</span>
+            {item.checked !== undefined && <span className="context-menu-check" aria-hidden>{item.checked && <IconCheck size={14} />}</span>}
           </button>
         </Fragment>
       ))}
     </div>,
   );
+}
+
+function portalToContainer(container: HTMLElement | null | undefined, node: ReactNode) {
+  return container ? createPortal(visiblePortalContent(node), container) : portalToBody(node);
 }

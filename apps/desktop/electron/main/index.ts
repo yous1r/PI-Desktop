@@ -1,3 +1,4 @@
+import { createBackgroundContinuationCoordinator } from "./runtime/background-continuations";
 import {
   app,
   BrowserWindow,
@@ -6,6 +7,11 @@ import {
   session,
 } from "electron";
 import { join } from "node:path";
+import {
+  createDefaultLocalAppDeps,
+  createLocalAppCatalog,
+  type LocalAppCatalog,
+} from "./local-apps";
 import {
   applyNetworkProxyFromAppSettings,
   currentNetworkProxy,
@@ -22,6 +28,7 @@ import {
   type ActivationScope,
   type AgentEventEnvelope,
   type CloseBehavior,
+  type ComputerGrantView,
   type KeybindingOverrides,
   type PlanExecutionFinishStatus,
 } from "@pi-desktop/shared";
@@ -62,6 +69,8 @@ import { MainProcessState } from "./bootstrap/main-state";
 import { registerApplicationActivation } from "./bootstrap/app-activation";
 import { createHostRuntime } from "./runtime/host";
 import { createSidecarRuntime } from "./runtime/sidecar";
+import { createForegroundCacheWarming } from "./runtime/foreground-cache-warming";
+import { createComputerCursorOverlay } from "./computer-use/cursor-overlay";
 import { createEventPersistence } from "./runtime/event-persistence";
 import { createPlanRuntime } from "./runtime/plans";
 import { createModeServices } from "./runtime/mode-services";
@@ -70,6 +79,8 @@ import {
   createProviderCatalogRuntime,
 } from "./runtime/provider-catalog";
 import { createSessionLaunchRuntime } from "./runtime/session-launch";
+import { currentModeBundle } from "./runtime/mode-subagents";
+import { createModeSkillRuntime, enabledModeSkillsOrNone } from "./runtime/mode-skills";
 import { createSessionCoordination } from "./runtime/session-coordination";
 import { createScheduledRuntime } from "./runtime/scheduled";
 import { createDesktopServices } from "./services/desktop-services";
@@ -77,10 +88,9 @@ import { createPluginServices } from "./services/plugin-services";
 import type { ComposerSuggestionAnswer } from "./services/composer-suggestion";
 import { wirePluginThemeRuntimeServices } from "./plugin-theme-services";
 import { createSessionCollaborationService } from "./services/session-collaboration";
-import {
-  createApplicationLifecycle,
-} from "./bootstrap/app-lifecycle";
+import { createApplicationLifecycle } from "./bootstrap/app-lifecycle";
 import { registerApplicationStartup } from "./bootstrap/startup";
+import { prewarmBuiltinViews } from "./builtin-view-warmup";
 import { createLauncher } from "./bootstrap/launcher";
 import { createWorkPanelRuntime } from "./bootstrap/work-panel";
 import { createCloseBehaviorRuntime } from "./bootstrap/close-behavior";
@@ -110,6 +120,7 @@ const {
 const getHost = () => mainState.host;
 const getMainWindow = () => mainState.mainWindow;
 const getSidecar = () => mainState.sidecar;
+const foregroundCacheWarming = createForegroundCacheWarming({ getMainWindow, getSidecar });
 
 let applicationLifecycle: ReturnType<typeof createApplicationLifecycle> | null = null;
 let launcherRuntime: ReturnType<typeof createLauncher> | null = null;
@@ -310,6 +321,10 @@ const pluginServices = createPluginServices({
   pluginActiveInProject,
   getMainWindow,
   getHost,
+  invalidateCacheWarming: async (sessionId) => {
+    await getSidecar()?.call("agent.invalidateCacheWarming", sessionId ? { sessionId } : { all: true })
+      .catch(() => undefined);
+  },
   sendToRenderer,
   safeOpenExternal,
   stripWinLongPrefix,
@@ -342,6 +357,7 @@ const pluginServices = createPluginServices({
    * coordination instance that reads it too.
    */
   getActiveTurn: (sessionId) => activeTurns.get(sessionId) ?? null,
+  isTurnDispatchable: (sessionId, turnId) => isTurnDispatchable(sessionId, turnId),
   /** The same scope lookup every plugin view IPC consults. */
   isPluginActiveInProject: (pluginId, projectPath) => pluginActiveInProject(pluginId, projectPath === undefined ? currentWorkspacePath() : projectPath),
   vendorOAuth,
@@ -356,6 +372,7 @@ const {
   pluginViews,
   browserHost,
   announceTurnEnded,
+  observePersistedUserMessage,
   speech,
 } = pluginServices;
 
@@ -377,6 +394,8 @@ const {
 } = providerCatalogRuntime;
 
 const createdSessionLaunchRuntime = createSessionLaunchRuntime({
+  getModeBundle: (mode) => currentModeBundle(modeServices.catalog, mode),
+  getModeSkills: (mode) => enabledModeSkillsOrNone(modeServices.catalog, mode),
   runtimeState,
   logger,
   userMcp,
@@ -477,6 +496,7 @@ function sendToRenderer(channel: string, payload: unknown) {
     applicationLifecycle?.applyNativeThemeSource({
       theme: applicationAppearanceState.appThemePreference,
     });
+    foregroundCacheWarming.notePluginChanged(payload);
   }
   if (!IPC_WHITELIST.has(channel)) return;
   const window = mainState.mainWindow;
@@ -587,6 +607,7 @@ const createdLauncher = createLauncher({
   logger,
   safeOpenExternal,
   toggleMainWindow,
+  dataDir,
 });
 launcherRuntime = createdLauncher;
 const {
@@ -647,10 +668,12 @@ const sessionCoordination = createSessionCoordination({
    * inferred from the previous turn's end.
    */
   onTurnStarted: (sessionId: string, turnId: string) => {
+    foregroundCacheWarming.noteTurnStarted(sessionId);
     pluginServices.pluginSession.noteTurnStarted(sessionId, turnId);
     // A new turn owns the composer now, so a suggestion about the previous one
     // stops being shown and stops being showable (ADR 0333).
     pluginServices.composerSuggestion.noteTurnStarted(sessionId, turnId);
+    pluginServices.announceObservedSession("session:turnStarted", { sessionId, turnId });
   },
 });
 const {
@@ -702,6 +725,16 @@ const sessionCollaboration = createSessionCollaborationService({
   log: (message, data) => logger.app("runtime", "warn", message, { data }),
 });
 
+const backgroundContinuations = createBackgroundContinuationCoordinator({
+  getHost,
+  start: async (sessionId, origin) => {
+    if (!mainState.agentHostBridge) throw new Error("Agent Host unavailable");
+    return mainState.agentHostBridge.startBackgroundContinuation(sessionId, origin);
+  },
+  isQuitting: () => mainState.quitting,
+  log: (message, error) => logger.app("session", "warn", message, { data: String(error) }),
+});
+
 const modeServices = createModeServices({
   getHost,
   getAgentHostBridge: () => mainState.agentHostBridge,
@@ -709,6 +742,17 @@ const modeServices = createModeServices({
   sendToRenderer,
   logger,
   isQuitting: () => mainState.quitting,
+});
+
+/**
+ * Mode-private skill access (issue #2544 §3). Built on the mode catalog so a
+ * mode's `skills/` folder and its `disabledSkills` switches are the only
+ * source; the session's current mode is read from the host on every load, so a
+ * mode switch invalidates the previous menu selection instead of loading it.
+ */
+const modeSkills = createModeSkillRuntime({
+  catalog: modeServices.catalog,
+  getHost,
 });
 
 const planRuntime = createPlanRuntime({
@@ -730,10 +774,14 @@ const planRuntime = createPlanRuntime({
   pendingExecutionFinishes,
   announceTurnEnded,
   emitAgentEvent: (envelope) => emitAgentEvent(envelope),
+  persistInterruptionMessage: (sessionId, turnId, message) =>
+    eventPersistence.persistInterruptionMessage(sessionId, turnId, message),
   acquireSessionOperation,
   resolveAgentRuntimeLaunch,
   isQuitting: () => mainState.quitting,
-  onTurnSettled: sessionCollaboration.settle,
+  onTurnSettled: async (sessionId, turnId) => {
+    try { await sessionCollaboration.settle(sessionId, turnId); } finally { backgroundContinuations.wake(); }
+  },
   onTurnEnded: (sessionId, turnId, end) => modeServices.runs.settleTurn(sessionId, turnId, end),
 });
 const {
@@ -768,12 +816,29 @@ const eventPersistence = createEventPersistence({
 });
 const { persistAgentEvent } = eventPersistence;
 
+/**
+ * The agent's drawn cursor and the indicator feed (ADR 0342 §10).
+ *
+ * The overlay is created lazily by its own module on the first draw command,
+ * and it closes with the grant: a window that outlived the authority it was
+ * drawn for would tell the user an action is still possible when it is not.
+ */
+const computerCursorOverlay = createComputerCursorOverlay({
+  log: (message, data) => logger.app("runtime", "warn", message, data),
+});
+function publishComputerGrant(grant: ComputerGrantView | null): void {
+  sendToRenderer(IPC.event.computerGrantChanged, { grant });
+  if (!grant || grant.state !== "active") computerCursorOverlay.close();
+}
+
 const sidecarRuntime = createSidecarRuntime({
+  observeBackgroundResult: backgroundContinuations.observe,
   runtimeState,
   steeringReplies,
   logger,
   sendToRenderer,
   persistAgentEvent,
+  readPluginModelContext: pluginServices.readPluginModelContext,
   activeTurns,
   approvedExecutionIdsBySession,
   claimedExecutionSessions,
@@ -794,16 +859,23 @@ const sidecarRuntime = createSidecarRuntime({
   sessionProjects,
   loadUserSkillBody,
   activeUserSkills,
+  // A mode-private id is resolved against the session's current mode; a stale
+  // selection (mode switched, skill disabled or moved) throws instead of
+  // falling back to a same-named global skill (issue #2544 §3).
+  loadModeSkillBody: modeSkills.loadForSession,
   // Runtime consumers honor the inline-visualization switch; the Skills page
   // keeps reading the raw host state above.
   disabledBuiltinSkills: runtimeDisabledBuiltinSkills,
   pluginActiveInProject,
   currentNetworkProxy,
+  computerCursorOverlay,
+  publishComputerGrant,
 });
 emitAgentEvent = sidecarRuntime.emitAgentEvent;
 const { startSidecar } = sidecarRuntime;
 
 const { startHost } = createHostRuntime({
+  onBackgroundTasksChanged: backgroundContinuations.wake,
   runtimeState,
   dataDir,
   logger,
@@ -836,7 +908,10 @@ runtimeLifecycle = createRuntimeLifecycle({
   logger,
   sendToRenderer,
   startHost,
-  startSidecar,
+  startSidecar: async () => {
+    await startSidecar();
+    foregroundCacheWarming.sync();
+  },
   drainApprovedPlanExecutions,
   applyNetworkProxyFromAppSettings,
   plugins,
@@ -890,9 +965,34 @@ const liveCallService = createLiveCallService({
   onCallView: (view) => liveVoiceWidget.publish(view),
 });
 
+/**
+ * Installed applications for the plugin launcher.
+ *
+ * The scanning adapter needs real filesystem and Electron access, whose wiring
+ * is asynchronous, while IPC registration is synchronous. This handle awaits
+ * that wiring on first use, warms the first scan in the background so the first
+ * `Alt+Space` already has application tiles, and reports "still scanning" until
+ * it exists (docs/spec/07-plugins/18-plugin-launcher.md §4).
+ */
+let localAppsCatalog: LocalAppCatalog | null = null;
+const localAppsReady = createDefaultLocalAppDeps().then((deps) => {
+  const catalog = createLocalAppCatalog(deps);
+  localAppsCatalog = catalog;
+  void catalog.refresh().catch(() => undefined);
+  return catalog;
+});
+const localApps: LocalAppCatalog = {
+  list: async () => (await localAppsReady).list(),
+  refresh: async () => (await localAppsReady).refresh(),
+  launch: async (appId) => (await localAppsReady).launch(appId),
+  isScanning: () => localAppsCatalog?.isScanning() ?? true,
+  diagnostics: () => localAppsCatalog?.diagnostics() ?? [],
+};
+
 function registerIpc() {
   return registerIpcHandlers({
     modeServices,
+    isSessionBusy,
     restartForStorage: () => {
       shutdownState.quitConfirmed = true;
       app.relaunch({ args: [...process.argv.slice(1).filter((arg) => arg !== "--pi-managed-storage"), "--pi-managed-storage"] });
@@ -903,6 +1003,7 @@ function registerIpc() {
     ipcMain,
     getMainWindow,
     getHost,
+    publishComputerGrant,
     getSidecar,
     getAgentHostBridge: () => mainState.agentHostBridge,
     getBackendRouter: () => startupState.backendRouter,
@@ -910,13 +1011,18 @@ function registerIpc() {
     setNotificationViewingSessionId: (sessionId: string | null) => {
       mainState.notificationViewingSessionId = sessionId;
     },
+    setCacheWarmingViewingSession: foregroundCacheWarming.setViewingSession,
     /** The shell reports the session on screen; plugin surfaces read it. */
     setActivePluginSession: (next) => pluginServices.pluginSession.setActiveSession(next),
     workspaceConsent: pluginServices.workspaceConsent,
     settleComposerSuggestion: (answer: ComposerSuggestionAnswer) =>
       pluginServices.composerSuggestion.settle(answer),
+    dropPluginFile: pluginServices.dropPluginFile,
     getPluginLauncherWindow: () => mainState.pluginLauncherWindow,
     togglePluginLauncher,
+    /** Same delivery path as the application menu, so readiness and focus are
+     * handled once instead of by the launcher IPC. */
+    openPluginMarket: () => dispatchApplicationMenuCommand("openPluginMarket"),
     safeOpenExternal,
     updater,
     dataDir,
@@ -927,6 +1033,7 @@ function registerIpc() {
     persistenceOutbox,
     logger,
     plugins,
+    localApps,
     speech,
     sessionCapabilityContext,
     enrichSession,
@@ -934,6 +1041,7 @@ function registerIpc() {
     beginTranscriptRewrite: eventPersistence.beginTranscriptRewrite,
     forgetTranscriptRewriteHistory: sessionCoordination.forgetTranscriptRewriteHistory,
     recordTurnStart,
+    observePersistedUserMessage,
     stripWinLongPrefix,
     normalizeSettings,
     validateSettingsWrite,
@@ -944,6 +1052,7 @@ function registerIpc() {
     applyDeveloperMode,
     applyPreventScreenSleep,
     applyKeepAwakeWhileRunning,
+    applyForegroundCacheWarming: foregroundCacheWarming.applySettings,
     resolveEffectiveCommandShell,
     modelsDevCatalog,
     vendorOAuth,
@@ -1027,6 +1136,7 @@ app.on("browser-window-created", (_event, window) => {
     if (getMainWindow() !== window || liveLifecycleWindows.has(window)) return;
     liveLifecycleWindows.add(window);
     const contentsId = window.webContents.id;
+    foregroundCacheWarming.observeWindow(window);
     window.on("hide", () => {
       void liveCallService.endForWebContents(contentsId, "window-hidden");
     });
@@ -1042,6 +1152,7 @@ app.on("browser-window-created", (_event, window) => {
   });
 });
 void app.whenReady().then(() => {
+  foregroundCacheWarming.observePowerMonitor(powerMonitor);
   installLiveMicrophonePermissionHandlers({
     targetSession: session.defaultSession,
     getMainWindow,
@@ -1071,6 +1182,7 @@ registerApplicationStartup({
   dispatchApplicationMenuCommand,
   dispatchNativeMenuAction,
   prewarmPluginLauncher,
+  prewarmBuiltinViews: () => prewarmBuiltinViews(plugins, pluginViews, id => pluginActiveInProject(id, currentWorkspacePath()), mainState),
   registerIpc,
   bootBackends,
   planUiProbe,
@@ -1079,6 +1191,7 @@ registerApplicationStartup({
   applyMacosWindowTranslucency,
   applyPreventScreenSleep,
   applyKeepAwakeWhileRunning,
+  applyForegroundCacheWarming: foregroundCacheWarming.applySettings,
   applyPluginLauncherShortcut,
   applyToggleWindowShortcut,
   ensureWindow,

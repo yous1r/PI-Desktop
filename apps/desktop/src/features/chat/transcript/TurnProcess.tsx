@@ -1,4 +1,3 @@
-import type { SubagentOutcome } from "../../../lib/subagent-topology";
 import { useContext, useEffect, useId, useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { AgentActivity } from "@pi-desktop/shared";
@@ -37,6 +36,7 @@ const LIVE_PHASE_KEYS: Partial<Record<AgentActivity["phase"], string>> = {
   compacting: "chat.compactingContext",
   recovering: "chat.recoveringTurn",
   retrying: "chat.processRunning",
+  "waiting-tool-stop": "chat.waitingForToolStop",
   "waiting-subagents": "chat.processRunning",
 };
 
@@ -58,9 +58,9 @@ export function TurnProcess({
   processParts,
   turnParts,
   visibleSteps,
-  delegationStatuses,
   isActive,
   failed,
+  stopped,
   activity,
   children,
 }: {
@@ -72,9 +72,10 @@ export function TurnProcess({
   isActive: boolean;
   /** The turn recorded a failure of its own, so the header must not claim success. */
   failed: boolean;
+  /** A delegation can settle as stopped without a final assistant row. */
+  stopped?: boolean;
   /** Live runtime stage, when the runtime reports one. */
   activity?: AgentActivity;
-  delegationStatuses?: ReadonlyMap<string, SubagentOutcome>;
   children: ReactNode;
 }) {
   const { t } = useTranslation();
@@ -82,8 +83,8 @@ export function TurnProcess({
   const revealRequest = useMemo(() => search && processContainsMessage(processParts, search.messageId)
     ? search.requestId : undefined, [processParts, search]);
   const summary = useMemo(() => cachedActivitySummary(
-    processParts.flatMap((part) => part.kind === "activity" ? part.items : []), delegationStatuses,
-  ), [processParts, delegationStatuses]);
+    processParts.flatMap((part) => part.kind === "activity" ? part.items : []),
+  ), [processParts]);
   const thinkingNow = useMemo(() => isTurnThinking(turnParts, isActive), [turnParts, isActive]);
   // Active processes start open and untouched completed ones close by default;
   // an explicit user choice stays authoritative. This does not depend on the
@@ -121,13 +122,14 @@ export function TurnProcess({
   // `startedAt` is absent for history that recorded no timing, and "0s" would be
   // a lie there, so the duration is dropped instead.
   const hasTiming = startedAt !== undefined && seconds > 0;
-  const phase = turnProcessPhase({ parts: turnParts, isActive, failed, activity });
+  const phase = turnProcessPhase({ parts: turnParts, isActive, failed, stopped, activity });
   // The header's label is the status alone. Duration and tool count are separate
   // values so each can be omitted independently, and the caret can follow the
   // last one instead of being pushed to the far edge of the band.
   const label = (() => {
     if (phase.kind === "failed") return t("chat.processFailed");
     if (phase.kind === "stopped") return t("chat.processStopped");
+    if (phase.kind === "unsettled") return t("chat.processUnsettled");
     if (phase.kind === "completed") return t("chat.processCompleted");
     // Live: only stages with their own settled wording get their own label. The
     // rest describe an instant at the start of a request, and naming them would
@@ -140,7 +142,7 @@ export function TurnProcess({
   // included, so the header must not add them again.
   const toolCount = summary.tools;
   return (
-    <section className={`turn-process${disclosure.open ? " open" : ""}${isActive ? " active" : ""}`}>
+  <section className={`turn-process${disclosure.open ? " open" : ""}${isActive ? " active" : ""}`}>
       <button
         type="button"
         ref={disclosure.titleRef}

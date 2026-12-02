@@ -35,6 +35,10 @@ try {
   });
 } finally { clearTimeout(timeout); }
 console.log(`Browser capture artifacts retained at ${artifacts}`);
+if (code !== 0) {
+  try { console.error(readFileSync(join(artifacts, "progress.log"), "utf8")); }
+  catch (error) { console.error("Could not read capture progress:", error.message); }
+}
 console.log(output.trim());
 const progress = join(artifacts, "progress.log");
 if (existsSync(progress)) console.log(`Browser capture stages:\n${readFileSync(progress, "utf8")}`);

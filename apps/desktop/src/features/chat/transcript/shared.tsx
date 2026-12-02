@@ -83,7 +83,7 @@ export function useMessageRevealRequest(messageId: string) {
  * Format a message timestamp for the toolbar.
  * Today → HH:mm:ss; other days → YYYY-MM-DD HH:mm:ss.
  */
-function formatMessageTime(iso: string, locale: string): string {
+export function formatMessageTime(iso: string, locale: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "";
   const now = new Date();
@@ -160,12 +160,15 @@ export function CopyButton({
 }
 export function MessageMeta({
   modelId,
+  responseModelId,
   usage,
   responseDurationMs,
   responseOutputTokens,
   responseOutputEstimated,
 }: {
   modelId?: string;
+  /** Concrete model the provider reported serving the turn, when it differs. */
+  responseModelId?: string;
   usage?: MessageUsage;
   responseDurationMs?: number;
   responseOutputTokens?: number;
@@ -187,9 +190,19 @@ export function MessageMeta({
   return (
     <div className="message-meta">
       {modelId ? (
-        <span className="message-meta-chip model" title={modelId}>
-          {modelId}
-        </span>
+        responseModelId ? (
+          <span
+            className="message-meta-chip model"
+            title={t("chat.servedByModel", { requested: modelId, served: responseModelId })}
+            aria-label={t("chat.servedByModel", { requested: modelId, served: responseModelId })}
+          >
+            {responseModelId}
+          </span>
+        ) : (
+          <span className="message-meta-chip model" title={modelId}>
+            {modelId}
+          </span>
+        )
       ) : null}
       {usage && showTurnUsage ? (
         <TurnUsageCapsule
@@ -298,7 +311,6 @@ export function AssistantErrorMessage({ message }: { message: UiMessage }) {
               className="copy-btn"
               onClick={() => {
                 useAppStore.getState().setSettingsTab("agent");
-                useAppStore.getState().setPage("settings");
               }}
             >
               {t("errors.action.openSettings")}
@@ -330,7 +342,11 @@ export function AssistantErrorMessage({ message }: { message: UiMessage }) {
           {message.modelId ? (
             <>
               <dt>{t("chat.errorModel")}</dt>
-              <dd>{message.modelId}</dd>
+              <dd>
+                {message.responseModelId
+                  ? t("chat.servedByModel", { requested: message.modelId, served: message.responseModelId })
+                  : message.modelId}
+              </dd>
             </>
           ) : null}
         </dl>

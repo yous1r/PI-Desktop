@@ -107,7 +107,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_database_uses_current_schema_and_future_schema_is_refused() {
+    fn fresh_database_uses_latest_schema_and_future_schema_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pi.sqlite");
         let db = Database::open(&path).unwrap();

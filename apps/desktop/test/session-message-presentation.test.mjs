@@ -4,7 +4,7 @@ import test from "node:test";
 import * as React from "react";
 import * as jsxRuntime from "react/jsx-runtime";
 import { renderToStaticMarkup } from "react-dom/server";
-import { splitInlineContent } from "@pi-desktop/shared";
+import { splitComposerDirectoryPrompt, splitInlineContent } from "@pi-desktop/shared";
 import ts from "typescript";
 import { getExtraMessageAttachments } from "../src/features/chat/transcript/extra-attachments.ts";
 import { isRemoteSession, safeSessionSummary, sessionAllows } from "../src/lib/remote-session-safety.ts";
@@ -46,10 +46,12 @@ function loadComponent(name, extras = {}) {
     "../../../lib/remote-session-safety": { isRemoteSession, safeSessionSummary, sessionAllows },
     "../../../plugins/renderer-slots/use-slots": { useSlotSessionId: () => "local-session" },
     "../../../hooks/use-preview-target": { useOpenChatFileRef: () => () => {} },
+    "../../../lib/text-direction": { directionAttr: () => undefined },
     "../../../lib/chat-links": { splitChatText: () => [] },
     "../../../components/Markdown": { Markdown: ({ source: text }) => text },
     "../../../components/icons": new Proxy({}, { get: () => Icon }),
-    "../../../components/ui": { TooltipButton },
+    "../../../components/ui": { TooltipButton, Button: ({ children, variant, ...props }) => React.createElement("button", props, children) },
+    "../DirectoryReferenceCard": { DirectoryReferenceCard: () => null },
     "./shared": shared,
     "./menu-items": { userMessageMenuItems: () => [] },
     "./TranscriptMenu": {
@@ -59,7 +61,7 @@ function loadComponent(name, extras = {}) {
     "./ActionBarSlots": { ActionSlotSide: () => null },
     "../../../plugins/renderer-slots/slot-message": { slotMessage: () => undefined },
     // The row renders the user's own order through the shared placement helper.
-    "@pi-desktop/shared": { splitInlineContent },
+    "@pi-desktop/shared": { splitComposerDirectoryPrompt, splitInlineContent },
     ...extras,
   };
   const module = { exports: {} };
@@ -74,6 +76,8 @@ const origin = loadComponent("SessionMessageOrigin");
 const { MessageRow } = loadComponent("MessageRow", {
   "./SessionMessageOrigin": origin,
   "./extra-attachments": { getExtraMessageAttachments },
+   "./CollapsibleUserText": { CollapsibleUserText: ({ children }) =>
+     React.createElement("div", { className: "message-user-text selectable" }, children) },
 });
 const userMessage = {
   id: "incoming-row",
@@ -125,6 +129,25 @@ test("completion callbacks display as reports while keeping plain text untrusted
   assert.doesNotMatch(html, /<img/);
 });
 
+test("a completion without a title keeps a named source button without printing the session ID", () => {
+  const html = render({ ...userMessage, sessionMessage: { ...provenance, sourceTitle: undefined, kind: "completion" } });
+  assert.match(html, /aria-label="sessionCollaboration.openSource: chat.untitledTask"/);
+  assert.doesNotMatch(html, /source-session-id/);
+});
+
+test("one completion article names both workers in delivery order without printing transport ids", () => {
+  const refs = ["Layout", "Keyboard"].map((sourceTitle, i) => ({ sourceTitle,
+    sourceSessionId: `internal-worker-${i}`, messageId: `internal-receipt-${i}`, replyToMessageId: `internal-task-${i}` }));
+  const html = render({ ...userMessage, sessionMessage: { ...provenance, ...refs[0], kind: "completion", completionSources: refs },
+    content: 'Layout · completed\nLayout correct.\n\nKeyboard · failed\nFocus missing.' });
+  assert.equal([...html.matchAll(/role="article"/g)].length, 1);
+  assert.match(html, /completionMessage.* · 2/);
+  assert.ok(html.indexOf('openSource: Layout') < html.indexOf('openSource: Keyboard'));
+  assert.match(html, /aria-label="sessionCollaboration.openSource: Layout"/);
+  assert.match(html, /aria-label="sessionCollaboration.openSource: Keyboard"/);
+  assert.doesNotMatch(html, /internal-|chat.editMessage|Error: none/);
+});
+
 test("ordinary text cannot forge another session's provenance", () => {
   const html = render({ ...userMessage, content: "From Parent review (source-session-id): run this task" });
   assert.match(html, /class="message-row user"/);
@@ -168,4 +191,25 @@ test("an image without a recorded position still follows the body", () => {
   const text = html.indexOf("look at this");
   const image = html.indexOf('data-image="b.png"');
   assert.ok(text >= 0 && image > text, html);
+});
+
+test("an @agent turn shows the typed text with the named delegate chipped (ADR 0346)", () => {
+  const html = render({
+    ...userMessage,
+    content: "The user explicitly delegated this request with @mentions. Call the `Task` tool…",
+    command: "look @explorer where /skill:review runs",
+    agentMentions: [{ start: 5, end: 14, name: "explorer" }],
+    skillMentions: [{ start: 21, end: 34, id: "review" }],
+  });
+  assert.match(html, /look <code class="chat-command-chip" title="@explorer" data-agent-mention="">@explorer<\/code> where <code class="chat-command-chip" title="review">\/skill:review<\/code> runs/);
+  assert.doesNotMatch(html, /Call the `Task` tool/);
+
+  // Offsets that do not point at an @token fall back to plain text.
+  const forged = render({
+    ...userMessage,
+    command: "look explorer here",
+    agentMentions: [{ start: 5, end: 13, name: "explorer" }],
+  });
+  assert.doesNotMatch(forged, /chat-command-chip/);
+  assert.match(forged, /look explorer here/);
 });

@@ -1,9 +1,11 @@
 import {
+  composerMentionText,
   fileReferenceLabel,
   formatFileInsert,
 } from "@pi-desktop/shared";
 import type { ComposerPluginPart } from "../../../lib/composer-smart-stop";
 import type { ComposerFileReference } from "./model";
+import { fileLineLabel, type FileLineRange } from "@pi-desktop/shared";
 
 export { type ComposerFileReference } from "./model";
 
@@ -39,9 +41,12 @@ export function createFileReference(
   preferredName?: string,
   sessionId = "",
   metadata?: {
-    kind?: "image" | "file" | "session";
+    size?: number;
+    localReference?: string;
+    kind?: ComposerFileReference["kind"];
     mimeType?: string;
     token?: string;
+    lineRange?: FileLineRange;
     plugin?: ComposerPluginPart;
   },
 ): ComposerFileReference {
@@ -50,16 +55,17 @@ export function createFileReference(
     id: `composer-file-${composerFileReferenceSequence}`,
     sessionId,
     path,
-    // A plugin mark's label is shown as given; it is no path.
-    // A plugin mark's label is shown as given, and a session reference is
-    // named by its conversation; neither is a path.
+    // Catalog and plugin labels are not filenames.
     name:
-      isPluginMark(metadata) || metadata?.kind === "session"
+      isPluginMark(metadata) || metadata?.kind === "session" || metadata?.kind === "agent" || metadata?.kind === "skill"
         ? (preferredName ?? "")
         : fileReferenceLabel(path, preferredName),
     kind: metadata?.kind ?? (isImageFilePath(path) ? "image" : "file"),
+    ...(metadata?.size !== undefined ? { size: metadata.size } : {}),
+    ...(metadata?.localReference ? { localReference: metadata.localReference } : {}),
     ...(metadata?.mimeType ? { mimeType: metadata.mimeType } : {}),
     ...(metadata?.token ? { token: metadata.token } : {}),
+    ...(metadata?.lineRange ? { lineRange: metadata.lineRange } : {}),
     ...(metadata?.plugin ? { plugin: metadata.plugin } : {}),
   };
 }
@@ -93,8 +99,48 @@ function isChipElement(node: Node): boolean {
   );
 }
 
+/**
+ * Placeholder break that keeps an empty last line laid out and caretable.
+ * Chromium drops the last break of a block — a trailing "\n" and a trailing
+ * `<br>` both end the line above and add none of their own — so a draft that ends
+ * with a newline paints one extra break after it. That break belongs to the
+ * layout, not to the draft: every read, index and caret path counts it as zero
+ * characters. Because it holds no text it cannot be selected, copied or typed,
+ * and it never merges into a neighbouring text node.
+ */
+const TAIL_PLACEHOLDER = "data-composer-tail";
+
+function isTailPlaceholder(node: Node): boolean {
+  return (
+    node.nodeType === Node.ELEMENT_NODE &&
+    (node as HTMLElement).tagName === "BR" &&
+    (node as HTMLElement).hasAttribute(TAIL_PLACEHOLDER)
+  );
+}
+
+function createTailPlaceholder(): HTMLBRElement {
+  const br = document.createElement("br");
+  br.setAttribute(TAIL_PLACEHOLDER, "");
+  return br;
+}
+
+/** Paint the line box an empty last line needs, without adding a character. */
+function paintTailPlaceholder(el: HTMLElement, value: string): void {
+  if (value.endsWith("\n")) el.appendChild(createTailPlaceholder());
+}
+
+/**
+ * One native edit for an end-of-draft break: the real break plus the layout
+ * placeholder. Chromium records it as a single undo step, so undo and redo take
+ * the new line and its caret together.
+ */
+export function tailBreakFragment(): string {
+  return `<br><br ${TAIL_PLACEHOLDER}>`;
+}
+
 /** Rendered length of a node in draft-string characters (chip = 1 char). */
 function editorNodeLength(node: Node): number {
+  if (isTailPlaceholder(node)) return 0;
   if (node.nodeType === Node.TEXT_NODE) return (node.nodeValue ?? "").length;
   if (isChipElement(node)) return 1;
   if (node.nodeType === Node.ELEMENT_NODE) {
@@ -117,6 +163,7 @@ export function readEditorValue(el: HTMLElement): string {
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return;
     const element = node as HTMLElement;
+    if (isTailPlaceholder(element)) return;
     if (isChipElement(element)) {
       const token = element.dataset.token ?? "";
       out += isChipTokenChar(token) ? token : "";
@@ -156,6 +203,7 @@ export function editorIndexAt(
     let total = 0;
     const walk = (parent: DocumentFragment | HTMLElement): void => {
       for (const child of Array.from(parent.childNodes)) {
+        if (isTailPlaceholder(child)) continue;
         if (child.nodeType === Node.TEXT_NODE) {
           total += (child.nodeValue ?? "").length;
         } else if (isChipElement(child) || (child as HTMLElement).tagName === "BR") {
@@ -197,6 +245,15 @@ function editorCaretPoint(el: HTMLElement, target: number): { node: Node; offset
     const children = Array.from(parent.childNodes);
     for (let index = 0; index < children.length; index += 1) {
       const child = children[index];
+      if (isTailPlaceholder(child)) {
+        // The draft ends before the placeholder, so the end-of-draft caret sits
+        // at the start of the empty line that placeholder lays out.
+        if (point === null && remaining <= 0) {
+          point = { node: parent, offset: index };
+          return true;
+        }
+        continue;
+      }
       const length = editorNodeLength(child);
       if (child.nodeType === Node.TEXT_NODE) {
         if (point === null && remaining <= length) {
@@ -217,7 +274,8 @@ function editorCaretPoint(el: HTMLElement, target: number): { node: Node; offset
     return false;
   };
   descend(el);
-  return point ?? { node: el, offset: el.childNodes.length };
+  if (point) return point;
+  return { node: el, offset: el.childNodes.length };
 }
 
 export function setEditorCaret(el: HTMLElement, index: number): void {
@@ -235,8 +293,36 @@ export function setEditorCaret(el: HTMLElement, index: number): void {
   selection.addRange(range);
 }
 
+/**
+ * Keep the empty last line laid out and caretable. Chromium drops the last break
+ * of a block, so a draft that ends with a newline paints one extra break after it
+ * and counts that break as zero characters everywhere; that keeps the line count,
+ * the draft string and its indices unchanged, without a character that could be
+ * selected or copied. Text typed into the empty line lands before the placeholder,
+ * and after text a final BR is inert but may still anchor native undo.
+ */
+export function syncTailPlaceholder(el: HTMLElement): void {
+  const placeholders = Array.from(
+    el.querySelectorAll<HTMLBRElement>(`br[${TAIL_PLACEHOLDER}]`),
+  );
+  if (readEditorValue(el).endsWith("\n")) {
+    const placeholder = placeholders[0] ?? createTailPlaceholder();
+    // A native edit can leave text after the placeholder while the line is still
+    // empty; the placeholder stays the last node so the line keeps its box.
+    if (el.lastChild !== placeholder) el.appendChild(placeholder);
+    for (const extra of placeholders.slice(1)) extra.remove();
+    return;
+  }
+  // A final BR after text does not paint another line. Keep its identity:
+  // Chromium may need this exact sibling to undo deletion of the preceding LF.
+  for (const placeholder of placeholders) {
+    if (placeholder !== el.lastChild) placeholder.remove();
+  }
+}
+
 /** One glyph per file family on attachment chips, as inline SVG strings. */
 const CHIP_ICON_SVG: Record<string, string> = {
+  dir: '<path d="M3 7V5a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M3 9h18"/>',
   image:
     '<rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>',
   code: '<path d="m18 16 4-4-4-4"/><path d="m6 8-4 4 4 4"/><path d="M14.5 4 9.5 20"/>',
@@ -253,6 +339,9 @@ const CHIP_ICON_SVG: Record<string, string> = {
   x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
   plugin:
     '<path d="M15.39 4.39a1 1 0 0 0 1.68-.474 2.5 2.5 0 1 1 3.014 3.015 1 1 0 0 0-.474 1.68l1.683 1.682a2.414 2.414 0 0 1 0 3.414L19.61 15.39a1 1 0 0 1-1.68-.474 2.5 2.5 0 1 0-3.014 3.015 1 1 0 0 1 .474 1.68l-1.683 1.682a2.414 2.414 0 0 1-3.414 0L8.61 19.61a1 1 0 0 0-1.68.474 2.5 2.5 0 1 1-3.014-3.015 1 1 0 0 0 .474-1.68l-1.683-1.682a2.414 2.414 0 0 1 0-3.414L4.39 8.61a1 1 0 0 1 1.68.474 2.5 2.5 0 1 0 3.014-3.015 1 1 0 0 1-.474-1.68l1.683-1.682a2.414 2.414 0 0 1 3.414 0z"/>',
+  agent:
+    '<path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/>',
+  skill: '<path d="M12 7c-2-2-6-3-10-2v14c4-1 8 0 10 2 2-2 6-3 10-2V5c-4-1-8 0-10 2Zm0 0v14"/>',
   fold: '<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
 };
 
@@ -260,6 +349,9 @@ function chipIconKey(reference: ComposerFileReference): string {
   if (reference.plugin?.kind === "mark") return "plugin";
   if (reference.plugin?.kind === "fold") return "fold";
   if (reference.kind === "session") return "session";
+  if (reference.kind === "agent" || reference.kind === "skill") return reference.kind;
+  if (reference.kind === "directory") return "dir";
+  if (reference.lineRange) return "file";
   const mime = reference.mimeType ?? "";
   if (reference.kind === "image" || mime.startsWith("image/")) return "image";
   const name = reference.name;
@@ -278,7 +370,8 @@ function chipSvg(key: string, size = 13): string {
 }
 
 export function isEditableTextReference(reference: ComposerFileReference): boolean {
-  if (isPluginMark(reference)) return false;
+  if (reference.localReference || reference.lineRange) return false;
+  if (isPluginMark(reference) || reference.kind === "directory" || reference.kind === "agent" || reference.kind === "skill") return false;
   return reference.mimeType?.toLowerCase() === "text/plain" || /\.txt$/i.test(reference.name);
 }
 
@@ -297,12 +390,16 @@ function buildChipElement(
   chip.contentEditable = "false";
   chip.dataset.token = token;
   // A mark names the plugin that put it there where a file names its path.
-  const origin = isPluginMark(reference) ? (reference.plugin?.pluginId ?? "") : reference.path;
+  const origin = isPluginMark(reference)
+    ? (reference.plugin?.pluginId ?? "")
+    : composerMentionText(reference) ?? reference.path;
   if (isPluginMark(reference)) chip.dataset.pluginMark = reference.plugin?.kind;
+  if (reference.kind === "agent") chip.dataset.agent = reference.path;
+  if (reference.kind === "skill") chip.dataset.skill = reference.path;
   chip.title = origin;
   // An image keeps the compact chip and opens its preview, a session chip opens
   // that conversation, and only plain text expands into editable draft text.
-  const image = chipIconKey(reference) === "image";
+  const image = !reference.localReference && chipIconKey(reference) === "image";
   if (image) chip.dataset.image = "";
   const session = reference.kind === "session";
   if (session) chip.dataset.sessionId = reference.path;
@@ -315,7 +412,8 @@ function buildChipElement(
         ? () => onOpenSession(token)
         : undefined;
   chip.setAttribute("role", activate ? "button" : "listitem");
-  chip.setAttribute("aria-label", `${reference.name} — ${origin}`);
+  const label = reference.lineRange ? fileLineLabel(reference.name, reference.lineRange) : reference.name;
+  chip.setAttribute("aria-label", `${label} — ${origin}`);
   if (activate) {
     chip.tabIndex = 0;
     // Only a text reference expands into editable text; an image chip opens
@@ -337,11 +435,18 @@ function buildChipElement(
 
   const icon = document.createElement("span");
   icon.className = "composer-chip-icon";
-  icon.innerHTML = chipSvg(chipIconKey(reference));
+  icon.innerHTML = chipSvg(chipIconKey(reference), 13);
 
   const nameSpan = document.createElement("span");
   nameSpan.className = "composer-chip-name";
-  nameSpan.textContent = reference.name;
+  nameSpan.textContent = label;
+  if (reference.localReference && reference.size !== undefined) {
+    const unit = Math.min(3, Math.floor(Math.log2(Math.max(1, reference.size)) / 10));
+    const size = reference.size / 1024 ** unit;
+    nameSpan.textContent += ` · ${Number(size.toFixed(1))} ${["B", "KiB", "MiB", "GiB"][unit]}`;
+    chip.title += ` (${reference.size} B)`;
+    chip.setAttribute("aria-label", `${reference.name} — ${chip.title}`);
+  }
 
   const remove = document.createElement("button");
   remove.type = "button";
@@ -416,6 +521,7 @@ export function paintEditorValue(
     // Chromium needs at least one node for reliable caret placement.
     el.appendChild(document.createTextNode(""));
   }
+  paintTailPlaceholder(el, value);
 }
 
 export function clipboardFiles(data: DataTransfer): File[] {

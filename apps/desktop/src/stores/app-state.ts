@@ -9,7 +9,6 @@ import type {
   AppSettings,
   AppVersionInfo,
   AskToolResolution,
-  ContextCompactionMark,
   Mode,
   ModelInfo,
   OnboardingState,
@@ -33,6 +32,7 @@ import type {
 import type { SettingsTabId } from "../lib/settings-search";
 import type { TranscriptSearchTarget, TranscriptView } from "../lib/transcript-reading";
 import type { TranscriptReadingPosition } from "../lib/transcript-reading-position";
+import type { TranscriptCompactionMark } from "../lib/transcript-compaction";
 import type {
   ProjectMeta,
   ProjectSort,
@@ -176,7 +176,7 @@ export type AppState = {
   /** Latest terminal outcome per session for compact sidebar feedback. */
   sessionOutcomes: Record<string, SidebarSessionOutcome>;
   /** Every checkpoint a session has installed, oldest first. */
-  sessionCompactions: Record<string, (ContextCompactionMark & { summary?: string })[]>;
+  sessionCompactions: Record<string, TranscriptCompactionMark[]>;
   providers: ProviderPublic[];
   recentModels: RecentModel[];
   rememberModel: (model: { providerId?: string; modelId?: string }) => void;
@@ -209,14 +209,24 @@ export type AppState = {
   toasts: ToastItem[];
   notifications: AppNotification[];
   unreadNotificationCount: number;
-  page: "chat" | "scheduled" | "plugins" | "settings";
+  page: "chat" | "scheduled" | "plugins" | "pluginView";
+  /**
+   * `<pluginId>/<viewId>` of the sidebar plugin view the `pluginView` route
+   * shows; null on every other route.
+   */
+  pluginViewRef: string | null;
+  /**
+   * Settings is a modal dialog over the current page, not a route. The dialog
+   * may still wait behind higher-priority startup overlays (guide, notice).
+   */
+  settingsOpen: boolean;
   /** Tab ids come from the shared settings index. */
   settingsTab: SettingsTabId;
   /** Pending row anchor (i18n key) to flash after landing on a settings tab. */
   settingsAnchor: string | null;
   /** Bumped by every setSettingsTab so a same-tab navigation is observable. */
   settingsTabNonce: number;
-  navStack: Array<{ page: AppState["page"]; sessionId?: string }>;
+  navStack: Array<{ page: AppState["page"]; sessionId?: string; pluginViewRef?: string }>;
   navIndex: number;
   error?: string | null;
   errorCode?: string | null;
@@ -229,6 +239,7 @@ export type AppState = {
   restoreTranscriptReading: (sessionId: string, position: TranscriptReadingPosition, signal: AbortSignal) => Promise<boolean>;
   loadTranscriptPage: (sessionId: string, direction: "before" | "after") => Promise<void>;
   returnToLatestTranscript: (sessionId: string) => void;
+  prepareReturnToLatestTranscript: (sessionId: string) => () => void;
   selectSession: (
     id: string,
     opts?: { record?: boolean } & NavigationOptions,
@@ -256,6 +267,7 @@ export type AppState = {
     targetSessionId?: string,
     onAccepted?: (sessionId: string) => void,
   ) => Promise<boolean>;
+  sendPlanRevision: (proposal: PlanProposal, content: string, draft?: ComposerDraftSnapshot) => Promise<boolean>;
   steerPrompt: (content: string, draft?: ComposerDraftSnapshot) => Promise<boolean>;
   enqueuePrompt: (
     content: string,
@@ -339,7 +351,8 @@ export type AppState = {
   restoreSession: (id: string) => void;
   renameSession: (id: string, title: string) => Promise<void>;
   /** Move an idle session into an already-known project, preserving history. */
-  moveSessionProject: (id: string, projectPath: string) => Promise<boolean>;
+  /** `projectPath: null` moves the session into the temporary group. */
+  moveSessionProject: (id: string, projectPath: string | null) => Promise<boolean>;
   deleteSession: (id: string) => Promise<void>;
   setSessionSort: (sort: SessionSort) => void;
   setSessionArchiveVisibility: (show: boolean) => void;
@@ -385,6 +398,17 @@ export type AppState = {
   handleAgentEvent: (envelope: AgentEventEnvelope) => void;
   handlePlansChanged: (event: PlanningStateEvent) => void;
   setPage: (page: AppState["page"], opts?: { record?: boolean }) => void;
+  /** Show a sidebar plugin view as the center page, recorded in history. */
+  openPluginPage: (ref: string) => void;
+  /**
+   * Forget plugin pages whose view is no longer offered; leaves a stale page
+   * that is on screen for the conversation.
+   */
+  dropStalePluginPages: (liveRefs: ReadonlySet<string>) => void;
+  /** Open the Settings dialog on its current (or the given) destination. */
+  openSettings: (tab?: AppState["settingsTab"]) => void;
+  closeSettings: () => void;
+  /** Open the Settings dialog on `tab`, even when that tab is already shown. */
   setSettingsTab: (tab: AppState["settingsTab"]) => void;
   setSettingsAnchor: (key: string | null) => void;
   navBack: () => void;
@@ -414,6 +438,9 @@ export type AppState = {
   activeWorkPanelTabId: string | null;
   /** Runtime-only work panel state owned by each conversation. */
   workPanelContexts: Record<string, WorkPanelContext>;
+  /** Runtime-only opt-in, and the last project whose entry each session received. */
+  fileManagerProjects: ReadonlySet<string>;
+  fileManagerTabReceipts: Record<string, string>;
   /** The user's preferred panel width; persisted, never below the regular minimum. */
   workPanelWidth: number;
   /**

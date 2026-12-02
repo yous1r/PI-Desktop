@@ -1,4 +1,4 @@
-import type { BackgroundTaskSummary } from "../../src/lib/api";
+import type { BackgroundTaskOutput, BackgroundTaskSummary } from "../../src/lib/api";
 
 /**
  * Stand-in for `useBackgroundTasks` in the container's render tests.
@@ -7,14 +7,16 @@ import type { BackgroundTaskSummary } from "../../src/lib/api";
  * static render, so the test installs the two lists the hook keeps apart:
  * `tasks` are the rows the container may render, `sessionTasks` are every
  * registry entry the host still lists for the session — including finished
- * tasks it keeps as history after their grace window closed. Keeping both in
- * the fixture is the point: the rendered container must answer only to
- * `tasks`.
+ * tasks it keeps as history after their rows left. Keeping both in the fixture
+ * is the point: the rendered container must answer only to `tasks`.
  */
 export type DockFixture = {
   tasks: BackgroundTaskSummary[];
   sessionTasks: BackgroundTaskSummary[];
   collapsed?: boolean;
+  activeTab?: "todo" | "tasks";
+  expandedId?: string;
+  output?: BackgroundTaskOutput;
 };
 
 declare global {
@@ -27,15 +29,15 @@ export function useBackgroundTasks() {
   return {
     tasks: fixture.tasks,
     sessionTasks: fixture.sessionTasks,
-    activeTab: "tasks" as const,
+    activeTab: fixture.activeTab ?? "tasks",
     openTasksTab() {},
     openTodoTab() {},
     collapsed: fixture.collapsed ?? true,
     setCollapsed() {},
     badge: 0,
     badgeText: "0",
-    expandedId: null,
-    output: null,
+    expandedId: fixture.expandedId ?? null,
+    output: fixture.output ?? null,
     toggleOutput() {},
     stop() {},
     remove() {

@@ -5,6 +5,8 @@ import {
   isCommandShellId,
   normalizeRadialMenuPreferences,
   radialMenuWriteError,
+  normalizeSidebarModulePreferences,
+  sidebarModulesWriteError,
   validateNetworkProxy,
   validateSpeechSettings,
   type CommandShellId,
@@ -171,18 +173,34 @@ export function createProviderCatalogRuntime({
     ) as T & { defaultCommandShell?: unknown; radialMenu?: unknown };
     return {
       ...(value as T),
+      backgroundJobContinuationEnabled: (value as T & { backgroundJobContinuationEnabled?: unknown }).backgroundJobContinuationEnabled === true,
       infiniteProviderRetry: (value as T & { infiniteProviderRetry?: unknown })
         .infiniteProviderRetry === true,
       keepAwakeWhileRunning: (value as T & { keepAwakeWhileRunning?: unknown })
         .keepAwakeWhileRunning === true,
+      scheduledTasksEnabled: (value as T & { scheduledTasksEnabled?: unknown })
+        .scheduledTasksEnabled !== false,
       jevEnabled: (value as T & { jevEnabled?: unknown }).jevEnabled === true,
+      codemodeEnabled: (value as T & { codemodeEnabled?: unknown }).codemodeEnabled === true,
       transcriptDisplayMode:
         (value as T & { transcriptDisplayMode?: unknown }).transcriptDisplayMode === "flat" ||
         (value as T & { transcriptDisplayMode?: unknown }).transcriptDisplayMode === "command-first" ||
         (value as T & { transcriptDisplayMode?: unknown }).transcriptDisplayMode === "fully-folded"
           ? (value as T & { transcriptDisplayMode?: unknown }).transcriptDisplayMode
           : "fully-folded",
+      autoCollapseSettledGroups:
+        (value as T & { autoCollapseSettledGroups?: unknown }).autoCollapseSettledGroups !== false,
+      autoCollapseThinking:
+        (value as T & { autoCollapseThinking?: unknown }).autoCollapseThinking !== false,
+      sessionContextDefaultOpen: (value as T & { sessionContextDefaultOpen?: unknown }).sessionContextDefaultOpen !== false,
       radialMenu: normalizeRadialMenuPreferences(value.radialMenu),
+      ...(Object.prototype.hasOwnProperty.call(value, "sidebarModules")
+        ? {
+            sidebarModules: normalizeSidebarModulePreferences(
+              (value as T & { sidebarModules?: unknown }).sidebarModules,
+            ),
+          }
+        : {}),
       defaultCommandShell: isCommandShellId(value.defaultCommandShell)
         ? value.defaultCommandShell
         : defaultCommandShellForPlatform(process.platform),
@@ -196,14 +214,21 @@ export function createProviderCatalogRuntime({
     const value = settings as T & {
       defaultCommandShell?: unknown;
       infiniteProviderRetry?: unknown;
+      backgroundJobContinuationEnabled?: unknown;
       keepAwakeWhileRunning?: unknown;
+      scheduledTasksEnabled?: unknown;
       jevEnabled?: unknown;
+      codemodeEnabled?: unknown;
       updatePreference?: unknown;
       lastNotifiedUpdateVersion?: unknown;
       networkProxy?: unknown;
       macosWindowTranslucency?: unknown;
+      startupAnimation?: unknown;
       transcriptDisplayMode?: unknown;
       radialMenu?: unknown;
+      autoCollapseSettledGroups?: unknown;
+      autoCollapseThinking?: unknown;
+      sessionContextDefaultOpen?: unknown;
     };
     if (
       Object.prototype.hasOwnProperty.call(value, "defaultCommandShell") &&
@@ -212,6 +237,9 @@ export function createProviderCatalogRuntime({
       throw Object.assign(new Error("defaultCommandShell is invalid"), {
         errorCode: ErrorCodes.COMMAND_SHELL_INVALID,
       });
+    }
+    if (Object.prototype.hasOwnProperty.call(value, "backgroundJobContinuationEnabled") && typeof value.backgroundJobContinuationEnabled !== "boolean") {
+      throw Object.assign(new Error("backgroundJobContinuationEnabled is invalid"), { errorCode: "INVALID_ARGUMENT" });
     }
     if (
       Object.prototype.hasOwnProperty.call(value, "infiniteProviderRetry") &&
@@ -230,10 +258,26 @@ export function createProviderCatalogRuntime({
       });
     }
     if (
+      Object.prototype.hasOwnProperty.call(value, "scheduledTasksEnabled") &&
+      typeof value.scheduledTasksEnabled !== "boolean"
+    ) {
+      throw Object.assign(new Error("scheduledTasksEnabled is invalid"), {
+        errorCode: ErrorCodes.INVALID_PARAMS,
+      });
+    }
+    if (
       Object.prototype.hasOwnProperty.call(value, "jevEnabled") &&
       typeof value.jevEnabled !== "boolean"
     ) {
       throw Object.assign(new Error("jevEnabled is invalid"), {
+        errorCode: ErrorCodes.INVALID_PARAMS,
+      });
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(value, "codemodeEnabled") &&
+      typeof value.codemodeEnabled !== "boolean"
+    ) {
+      throw Object.assign(new Error("codemodeEnabled is invalid"), {
         errorCode: ErrorCodes.INVALID_PARAMS,
       });
     }
@@ -248,6 +292,25 @@ export function createProviderCatalogRuntime({
       });
     }
     if (
+      Object.prototype.hasOwnProperty.call(value, "autoCollapseSettledGroups") &&
+      typeof value.autoCollapseSettledGroups !== "boolean"
+    ) {
+      throw Object.assign(new Error("autoCollapseSettledGroups is invalid"), {
+        errorCode: ErrorCodes.INVALID_PARAMS,
+      });
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(value, "autoCollapseThinking") &&
+      typeof value.autoCollapseThinking !== "boolean"
+    ) {
+      throw Object.assign(new Error("autoCollapseThinking is invalid"), {
+        errorCode: ErrorCodes.INVALID_PARAMS,
+      });
+    }
+    if (Object.prototype.hasOwnProperty.call(value, "sessionContextDefaultOpen") && typeof value.sessionContextDefaultOpen !== "boolean") {
+      throw Object.assign(new Error("sessionContextDefaultOpen is invalid"), { errorCode: ErrorCodes.INVALID_PARAMS });
+    }
+    if (
       Object.prototype.hasOwnProperty.call(value, "macosWindowTranslucency") &&
       typeof value.macosWindowTranslucency !== "boolean"
     ) {
@@ -255,9 +318,34 @@ export function createProviderCatalogRuntime({
         errorCode: ErrorCodes.INVALID_PARAMS,
       });
     }
+    if (Object.prototype.hasOwnProperty.call(value, "startupAnimation")) {
+      const startupAnimation = value.startupAnimation;
+      if (
+        !startupAnimation ||
+        typeof startupAnimation !== "object" ||
+        Array.isArray(startupAnimation) ||
+        Object.entries(startupAnimation).some(
+          ([key, field]) =>
+            (key !== "enabled" && key !== "skipWhenReady") ||
+            typeof field !== "boolean",
+        )
+      ) {
+        throw Object.assign(new Error("startupAnimation is invalid"), {
+          errorCode: ErrorCodes.INVALID_PARAMS,
+        });
+      }
+    }
     const radialMenuProblem = radialMenuWriteError(value.radialMenu);
     if (radialMenuProblem) {
       throw Object.assign(new Error(radialMenuProblem), {
+        errorCode: ErrorCodes.INVALID_PARAMS,
+      });
+    }
+    const sidebarModulesProblem = sidebarModulesWriteError(
+      (value as T & { sidebarModules?: unknown }).sidebarModules,
+    );
+    if (sidebarModulesProblem) {
+      throw Object.assign(new Error(sidebarModulesProblem), {
         errorCode: ErrorCodes.INVALID_PARAMS,
       });
     }

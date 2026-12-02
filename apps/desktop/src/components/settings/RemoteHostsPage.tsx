@@ -153,7 +153,7 @@ export function RemoteHostsPage() {
       mode: addMode === "pair" ? "pair" : "ssh",
       ssh: sshDraft(),
     });
-    setSettingsTab("general");
+    setSettingsTab("system");
     setSettingsAnchor("settings.network");
   }, [addMode, setSettingsAnchor, setSettingsTab, sshDraft]);
   const closeAddForm = useCallback(() => {

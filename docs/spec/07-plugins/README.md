@@ -24,8 +24,10 @@ this directory define the normative contracts and implementation boundaries.
 | [14-plugin-roadmap.md](14-plugin-roadmap.md) | Plugin roadmap |
 | [15-plugin-center.md](15-plugin-center.md) | Plugin center (publishing side) |
 | [16-trusted-extensions.md](16-trusted-extensions.md) | Trusted extensions (in-sidecar extension surface) |
-| [17-owned-extension-services.md](17-owned-extension-services.md) | Owner callbacks, runtime identity, session file previews and managed connections |
-| [18-workspace-execution.md](18-workspace-execution.md) | Local/SSH placement, services, resources and migration |
+| [17-plugin-glossary.md](17-plugin-glossary.md) | English–Chinese plugin terminology and usage |
+| [18-plugin-launcher.md](18-plugin-launcher.md) | Plugin launcher surface (`Alt+Space`), triggers, and local applications |
+| [19-owned-extension-services.md](19-owned-extension-services.md) | Owner callbacks, runtime identity, session file previews and managed connections |
+| [20-workspace-execution.md](20-workspace-execution.md) | Local/SSH placement, services, resources and migration |
 
 ## Read the code behind the contract
 

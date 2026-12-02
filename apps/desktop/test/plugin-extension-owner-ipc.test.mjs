@@ -68,7 +68,7 @@ test("transcript replacement explicitly retires as reconfigure without reporting
 const { registerPluginIpc } = load("../electron/main/ipc/plugin-ipc.ts", {
   electron: { dialog: {} }, "@pi-desktop/shared": shared, "@pi-desktop/plugin-devkit": {},
   "../browser-host": { BROWSER_PLUGIN_ID: "local.browser" }, "../plugin-runtime": {}, "../plugin-view-host": {},
-  "../plugin-renderer-extension": {},
+  "../plugin-renderer-extension": {}, "../plugin-context-cards": { invalidateContextCardScope() {} },
 });
 test("native uninstall clears connection authority before deleting registration, while disable retains it", async () => {
   const handlers = new Map(), events = []; let failCleanup = false;

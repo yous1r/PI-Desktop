@@ -79,6 +79,34 @@ test("records per conversation, newest-first, collapsing consecutive duplicates 
   assert.deepEqual(texts("s1"), ["b", "a"]);
 });
 
+test("local file history restores path, size and reference metadata without a source snapshot", () => {
+  const storage = installStorage();
+  const reference = {
+    path: "/synthetic/unavailable-large-file.bin", name: "large-file.bin", kind: "file",
+    size: 67108865, localReference: "11111111-2222-4333-8444-555555555555", token: "\ue001",
+  };
+  rememberComposerInput("source", snap("Inspect \ue001", [reference]));
+  assert.deepEqual(loadComposerInputHistory("source")[0].fileReferences, [reference]);
+  const stored = JSON.parse(storage.get(KEY)).sessions[0].entries[0].fileReferences[0];
+  assert.deepEqual(stored, reference, "history stores only the live reference metadata");
+  const harness = createHarness("store", { sessionId: "source" });
+  harness.run("older", { draftEmpty: true });
+  assert.deepEqual(harness.state.applied[0].references, [{ ...reference, attached: true }]);
+});
+
+test("input recall preserves line selections alongside local disk references", () => {
+  installStorage();
+  const references = [
+    { path: "/project/gpt.py", name: "gpt.py", kind: "file", token: "\ue001", lineRange: { start: 85, end: 86 } },
+    { path: "/outside/large.bin", name: "large.bin", kind: "file", token: "\ue002", size: 67108865, localReference: "11111111-2222-4333-8444-555555555555" },
+  ];
+  rememberComposerInput("source", snap("Compare \ue001 and \ue002", references));
+  assert.deepEqual(loadComposerInputHistory("source")[0].fileReferences, references);
+  const harness = createHarness("store", { sessionId: "source" });
+  harness.run("older", { draftEmpty: true });
+  assert.deepEqual(harness.state.applied[0].references, references.map(row => ({ ...row, attached: true })));
+});
+
 test("a conversation never recalls another conversation's prompts (AC1)", () => {
   installStorage();
   rememberComposerInput("s1", snap("from A"));
@@ -317,14 +345,14 @@ test("the composer wires recall, its exits, and the record point (AC3)", async (
   assert.match(hook, /loadHistory: \(\) => loadComposerInputHistory\(referenceSessionId\)/);
   assert.match(hook, /draft\.draftRevision\(draftKey\) !== appliedRevisionRef\.current/);
   assert.match(hook, /useEffect\(\(\) => \{\s*exitBrowsing\(\);\s*\}, \[draftKey\]\);/);
-  assert.match(composer, /onInput=\{\(source, caret\) => \{\s*inputHistory\.exitBrowsing\(\);/);
+  assert.match(composer, /onInput=\{\(source, caret, composing\) => \{\s*inputHistory\.exitBrowsing\(\);/);
   assert.match(composer, /onHistoryNavigate=\{inputHistory\.navigate\}/);
   assert.match(composer, /recordHistory: inputHistory\.record/);
   // Both submit entry points — the composer's Enter and the toolbar's Send —
   // leave browsing before the draft is cleared.
   assert.match(
     composer,
-    /const submitFromComposer = \(steering\?: boolean\) => \{\s*inputHistory\.exitBrowsing\(\);\s*return submit\(steering\);\s*\};/,
+    /const submitFromComposer = \(steering\?: boolean\) => \{\s*inputHistory\.exitBrowsing\(\);\s*return submit\(revisionPlan \? false : steering\);\s*\};/,
   );
   assert.match(composer, /onSubmit=\{\(steering\) => void submitFromComposer\(steering\)\}/);
   assert.match(composer, /submit=\{submitFromComposer\}/);

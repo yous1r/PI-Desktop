@@ -155,7 +155,7 @@ test("the work panel renders the terminal tab with the shared pane component", (
   assert.match(panel, /function terminalTool\(/);
   assert.match(panel, /createTab: \(\) => terminalWorkPanelTab\(target\)/);
   assert.match(panel, /\.\.\.workPanelTools\(t, pluginViews\),\n\s+terminalTool\(t, \{/);
-  assert.match(panel, /const tab = item\.tab \?\? item\.createTab\?\.\(\)/);
+  assert.match(panel, /const tab = item\.tab \? launcherWorkPanelTab\(tabs, item\.tab\) : item\.createTab\?\.\(\)/);
   // The launcher icon map covers every tab kind the strip can display.
   assert.match(panel, /terminal: IconTerminal,/);
   // The pane is mounted through the tabpanel contract the other kinds use.

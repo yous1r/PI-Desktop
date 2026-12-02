@@ -218,7 +218,7 @@ runtime, verifying the host build, building the Desktop application once, and
 invoking electron-builder. This avoids a redundant Desktop build without
 changing the package scripts or release artifacts.
 
-**Default macOS release policy:** GitHub tag releases Developer ID-sign,
+**Official upstream macOS release policy:** `vastsa/PI-Desktop` tag releases Developer ID-sign,
 notarize, staple, and Gatekeeper-verify macOS DMG/ZIP before upload (D450 /
 ADR 0289). Missing signing or notarization secrets fail the job. A
 `workflow_dispatch` run may set `sign_macos: false` only to produce unsigned
@@ -232,7 +232,7 @@ static host-core and `pi-host` assets still reach its GitHub Release, and the
 macOS feed merge runs only on `vastsa/PI-Desktop`. The official repository's
 tag builds are unchanged. That release is also where the SSH bootstrap of a
 desktop built in that repository downloads `pi-host` (`PI_HOST_RELEASE_REPO`,
-[ADR 0339](../../adr/0339-fork-release-pi-host-source.md)), so its tag must be
+[ADR 0348](../../adr/0348-fork-release-pi-host-source.md)), so its tag must be
 published before the desktop sets up a remote host.
 
 Before builds, `node scripts/check-release-versions.mjs` checks all workspace
@@ -316,21 +316,14 @@ lane fails before upload if its own feed is missing.
 **Pull-request review packages.** `.github/workflows/pr-package.yml` runs on
 every pull request and on manual dispatch. One Windows x64 runner builds the
 locked host-core, runs `dist:win` (NSIS setup, portable ZIP, portable EXE, all
-with `--publish never`). The installers are uploaded as workflow artifacts for
+with `--publish never`). The installers (setup, ZIP and EXE) are uploaded as workflow artifacts for
 14 days with a SHA-256 summary. Independently developed plugins own their build,
 compatibility and package workflows in their own repositories. The Desktop workflow has read-only contents permission, uses no
 secrets, creates no tag and publishes no GitHub Release or updater feed. These
 packages are unsigned review builds; a tag push through `release.yml` remains
 the only release path.
 
-### 4.4 Documentation site deployment
-
-The release workflow does not deploy the documentation site. Vercel Git
-Deployments are disabled in `docs/vercel.json`, so changes to documentation
-sources do not automatically update the production site. Deployments must be
-initiated manually in Vercel when required.
-
-### 4.5 CNB mirror trigger
+### 4.4 CNB mirror trigger
 
 After `softprops/action-gh-release` publishes or updates a GitHub Release,
 `.github/workflows/mirror-to-cnb.yml` starts the CNB pipeline at
@@ -353,7 +346,7 @@ Re-running the workflow for the same tag is safe if the CNB pipeline is
 idempotent. It does not rebuild desktop artifacts and does not change
 electron-updater feeds.
 
-### 4.6 GitHub Actions secrets for macOS signing
+### 4.5 GitHub Actions secrets for macOS signing
 
 Create these under GitHub → repository `vastsa/PI-Desktop` → Settings →
 Secrets and variables → Actions. Never commit the p12, password, Apple ID, or
@@ -376,7 +369,7 @@ base64 -i developer-id-application.p12 | pbcopy
 On Linux use `base64 -w0 developer-id-application.p12`. Files that must never
 enter git: `*.p12`, `*.cer`, `*.p8`, `*.mobileprovision`.
 
-### 4.7 macOS signing observability and timeouts
+### 4.6 macOS signing observability and timeouts
 
 `electron-builder` prints one line before signing — `signing
 file=release/mac-arm64/PI-Desktop.app platform=darwin type=distribution

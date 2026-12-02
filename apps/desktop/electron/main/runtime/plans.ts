@@ -1,4 +1,5 @@
-import { ErrorCodes, IPC, type AgentEventEnvelope, type AppNotification, type MessageUsage, type PlanExecution, type PlanExecutionFinishStatus, type UiMessage } from "@pi-desktop/shared";
+import { randomUUID } from "node:crypto";
+import { ErrorCodes, IPC, type AgentEventEnvelope, type AppError, type AppNotification, type MessageUsage, type PlanExecution, type PlanExecutionFinishStatus, type UiMessage } from "@pi-desktop/shared";
 import { executionFromResponse, executionListFromResponse, planExecutionFromUnknown } from "@pi-desktop/host-runtime";
 import type { RuntimeState } from "./context";
 import type {
@@ -17,6 +18,7 @@ export type FinishTurnOptions = {
   turnId: string;
   createNotification?: boolean;
   recoverInflight?: boolean;
+  interruptionError?: AppError;
 };
 
 /**
@@ -62,6 +64,7 @@ export type PlanRuntimeDependencies = {
    */
   announceTurnEnded: (payload: TurnEndedPayload) => void;
   emitAgentEvent: (envelope: AgentEventEnvelope) => void;
+  persistInterruptionMessage: (sessionId: string, turnId: string, message: UiMessage) => Promise<void>;
   acquireSessionOperation: (sessionId: string) => Promise<() => void>;
   resolveAgentRuntimeLaunch: (...args: any[]) => Promise<any>;
   isQuitting: () => boolean;
@@ -92,6 +95,7 @@ export function createPlanRuntime({
   pendingExecutionFinishes,
   announceTurnEnded,
   emitAgentEvent,
+  persistInterruptionMessage,
   acquireSessionOperation,
   resolveAgentRuntimeLaunch,
   isQuitting,
@@ -128,14 +132,22 @@ function hostTurnStatus(
 }
 
 /**
- * The error a settled failing turn carries into Agent Host. The terminal event
- * owns the real message; this path only runs when that event never landed, so the
- * code the settlement recorded is the best available description.
+ * The error carried by Agent Host settlement when a runtime terminal event
+ * could not deliver it.
  */
 function hostTurnError(
   reason: TurnEndReason,
   errorCode: string | undefined,
+  interruptionError: AppError | undefined,
 ): { code: string; message: string; retriable: boolean; traceId: string } | undefined {
+  if (interruptionError) {
+    return {
+      code: interruptionError.code,
+      message: interruptionError.message,
+      retriable: interruptionError.retriable ?? false,
+      traceId: interruptionError.traceId ?? "",
+    };
+  }
   if (reason !== "error") return undefined;
   const code = errorCode ?? "TURN_ERROR";
   return { code, message: code, retriable: false, traceId: "" };
@@ -199,6 +211,12 @@ function finishTurn(
     options.createNotification ??
     (!wasPlanSubmission && shouldCreateTaskNotification(id));
   const recoverInflight = options.recoverInflight === true;
+  // A user Stop locked before the crash owns the outcome: the turn ends as an
+  // ordinary abort, without a crash card or a crash code in Agent Host.
+  const interruptionError = peekAbortReason(id, turnId) === undefined
+    ? options.interruptionError
+    : undefined;
+  const ownsLiveTurn = () => !isQuitting() && isActiveTurn(id, turnId);
 
   const runFinalization = async (): Promise<void> => {
     try {
@@ -224,7 +242,7 @@ function finishTurn(
               notification: result.notification,
             });
           }
-          if (result.recovered) {
+          if (result.recovered && (!interruptionError || ownsLiveTurn())) {
             // Settle the renderer's streaming row the same way a final
             // message_end would have, so it does not stay "streaming" forever.
             emitAgentEvent({
@@ -239,6 +257,34 @@ function finishTurn(
             sessionId: id,
             data: String(e),
           });
+        }
+      }
+
+      if (interruptionError && ownsLiveTurn()) {
+        const ts = Date.now();
+        const identity = { sessionId: id, turnId, ts };
+        const message: UiMessage = {
+          id: randomUUID(),
+          role: "assistant",
+          turnId,
+          content: "",
+          createdAt: new Date(ts).toISOString(),
+          status: "error",
+          isError: true,
+          error: interruptionError,
+        };
+        await persistInterruptionMessage(id, turnId, message).catch((error: unknown) => {
+          logger.app("persistence", "warn", "interruption message enqueue failed", {
+            sessionId: id, data: String(error),
+          });
+        });
+        if (ownsLiveTurn()) {
+          emitAgentEvent({ ...identity, event: { type: "message_end", message } });
+          // Agent Host gets the interrupted outcome when finalization releases.
+          sendToRenderer(IPC.event.agentMessage, {
+            ...identity,
+            event: { type: "error", error: interruptionError },
+          } satisfies AgentEventEnvelope);
         }
       }
 
@@ -272,6 +318,17 @@ function finishTurn(
       }, 5 * 60 * 1000).unref();
     }
 
+    if (!isQuitting() && typeof onTurnEnded === "function") {
+      try {
+        await onTurnEnded(id, turnId, {
+          reason,
+          ...(turnUsage ? { usage: turnUsage } : {}),
+          ...(errorCode ? { errorCode } : {}),
+        });
+      } catch (error) {
+        logger.app("session", "warn", "mode run settlement failed", { sessionId: id, data: String(error) });
+      }
+    }
     // The turn can no longer start a plugin tool, and its finalization record
     // still holds the queue, so the announcement observes a settled turn. Every
     // delivery failure is isolated inside the announcement itself.
@@ -306,21 +363,9 @@ function finishTurn(
         id,
         turnId,
         hostTurnStatus(reason),
-        hostTurnError(reason, errorCode),
+        hostTurnError(reason, errorCode, interruptionError),
       );
       runtimeState.agentHostBridge?.agentHost.kick(id);
-    }
-    if (!isQuitting() && typeof onTurnEnded === "function") {
-      void onTurnEnded(id, turnId, {
-        reason,
-        ...(turnUsage ? { usage: turnUsage } : {}),
-        ...(errorCode ? { errorCode } : {}),
-      }).catch((error: unknown) => {
-        logger.app("session", "warn", "mode run settlement failed", {
-          sessionId: id,
-          data: String(error),
-        });
-      });
     }
     // Settlement of the durable turn is the trigger for the collaborators that
     // follow it; a turn with no durable end has nothing to settle.
@@ -450,7 +495,7 @@ async function dispatchApprovedPlan(rawExecution: unknown): Promise<void> {
 
     const [settings, sessionResult] = await Promise.all([
       runtimeState.host.call("settings.get"),
-      runtimeState.host.call<{ session?: any }>("session.get", { id: execution.sessionId }),
+      runtimeState.host.call<{ session?: any }>("session.get", { id: execution.sessionId, messageLimit: 1 }),
     ]);
     if (!sessionResult.session) {
       throw Object.assign(new Error("Session not found"), {

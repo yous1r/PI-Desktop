@@ -80,6 +80,7 @@ async function launch(){
  const widget=await connect(targets.find(t=>t.url.includes('surface=personal-todos')).webSocketDebuggerUrl);
  const main=await connect(targets.find(t=>t.url.includes('renderer/index.html')&&!t.url.includes('surface=')).webSocketDebuggerUrl);
  await waitFor(()=>widget.eval(`Boolean(document.querySelector('.personal-todos-expand'))`),'compact widget ready');
+ await main.eval(`localStorage.setItem('pi.desktop.startupGuide', JSON.stringify({ completedVersion: 999999 })); document.querySelector('[data-surface="startup-guide"] .icon-btn')?.click();`);
  return {widget,main};
 }
 async function quit(){const exited=once(child,'exit');await command('quit');await Promise.race([exited.then(([code])=>assert.equal(code,0)),delay(45000,undefined,{ref:false}).then(()=>{throw Error('Normal quit timed out');})]);for(const c of connections)c.close();connections=[];child=null;}
@@ -112,9 +113,10 @@ try{
  await waitFor(()=>main.eval(`!document.querySelector('.conversation-topbar.ct-work-panel-open')`),'work panel closed');
  await toolbarGeometry();
  await main.click('[data-nav="settings"]');
- await waitFor(()=>main.eval(`Boolean(document.querySelector('.settings-mode')&&document.querySelector('[data-nav="back-to-app"]')?.checkVisibility())`),'settings route ready');
- assert.equal(await main.eval(`[...document.querySelectorAll('.app-personal-todos-toggle')].some(e=>e.checkVisibility())`),false,'settings does not leave a floating todo entry');
- await main.click('[data-nav="back-to-app"]');
+ await waitFor(()=>main.eval(`Boolean(document.querySelector('[data-surface="settings-dialog"]')&&document.querySelector('[data-nav="close-settings"]')?.checkVisibility())`),'settings dialog ready');
+ assert.equal(await main.eval(`document.querySelectorAll('[data-surface="settings-dialog"] .app-personal-todos-toggle').length`),0,'settings dialog does not render a floating todo entry');
+ await main.click('[data-nav="close-settings"]');
+ await waitFor(()=>main.eval(`!document.querySelector('[data-surface="settings-dialog"]')`),'settings dialog closed');
  await waitFor(()=>main.eval(`Boolean(document.querySelector('.ct-actions .app-personal-todos-toggle')?.checkVisibility())`),'toolbar restored');
  for(let i=0;i<20;i++)await main.click('.app-personal-todos-toggle');
  assert.deepEqual((await command('inspect')).bounds,expandedBounds,'repeated titlebar clicks must not grow the window');

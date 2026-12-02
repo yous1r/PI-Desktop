@@ -2,21 +2,27 @@ import { describe, expect, it } from "vitest";
 import type { AgentEventEnvelope, UiMessage } from "@pi-desktop/shared";
 
 import type { LaunchResolver } from "./launch-resolver.js";
+import { PlanExecutionDispatcher } from "./plan-dispatch.js";
 import { RuntimeService, type RuntimeHostLink, type RuntimeSidecarLink, type TurnEndedInfo } from "./runtime-service.js";
 
 type Call = { method: string; params: Record<string, unknown> };
 
 class FakeHost implements RuntimeHostLink {
   calls: Call[] = [];
+  beforeCall?: (method: string) => Promise<void>;
   notify: ((method: string, params: unknown) => void) | null = null;
   available = true;
   private turnCounter = 0;
   messages = new Map<string, UiMessage[]>();
   failAppend = false;
+  /** Answer `session.beginTurn` like a Host that predates the turn ceiling. */
+  ignoreCeiling = false;
+  delivery?: { content: string; origin: NonNullable<UiMessage["sessionMessage"]> };
   session: Record<string, unknown> = { id: "s1", mode: "agent", permissionMode: "ask", providerId: "p1", modelId: "m1" };
 
   async call<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
     this.calls.push({ method, params });
+    if (this.beforeCall) await this.beforeCall(method);
     switch (method) {
       case "settings.get":
         return {} as T;
@@ -24,7 +30,11 @@ class FakeHost implements RuntimeHostLink {
         return { session: { ...this.session, id: params.id, messages: this.messages.get(String(params.id)) ?? [] } } as T;
       case "session.beginTurn":
         this.turnCounter += 1;
-        return { turnId: `turn-${this.turnCounter}` } as T;
+        return {
+          turnId: `turn-${this.turnCounter}`,
+          ...(params.sessionMessageId && this.delivery ? { sessionMessage: this.delivery } : {}),
+          ...(params.permissionCeiling && !this.ignoreCeiling ? { permissionCeiling: params.permissionCeiling } : {}),
+        } as T;
       case "session.appendMessage": {
         if (this.failAppend) throw Object.assign(new Error("disk full"), { errorCode: "INTERNAL" });
         const list = this.messages.get(String(params.sessionId)) ?? [];
@@ -37,6 +47,8 @@ class FakeHost implements RuntimeHostLink {
       case "session.saveInflightMessage":
         return { ok: true } as T;
       case "plans.abort":
+      case "plans.claimExecution":
+      case "plans.finishExecution":
         return {} as T;
       default:
         throw new Error(`unexpected host call ${method}`);
@@ -58,6 +70,7 @@ class FakeHost implements RuntimeHostLink {
 
 class FakeSidecar implements RuntimeSidecarLink {
   calls: Call[] = [];
+  beforeCall?: (method: string) => Promise<void>;
   notify: ((method: string, params: unknown) => void) | null = null;
   exit: ((info: { intentional: boolean; code: number | null; signal: NodeJS.Signals | null }) => void) | null = null;
   roots = new Map<string, string | undefined>();
@@ -70,8 +83,10 @@ class FakeSidecar implements RuntimeSidecarLink {
 
   async call<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
     this.calls.push({ method, params });
+    if (this.beforeCall) await this.beforeCall(method);
     switch (method) {
       case "agent.prompt":
+      case "agent.executeApprovedPlan":
         if (this.rejectPrompt) throw Object.assign(new Error("model not configured"), { data: { errorCode: "MODEL_NOT_CONFIGURED" } });
         this.running = true;
         return { accepted: true, turnId: params.turnId } as T;
@@ -84,6 +99,7 @@ class FakeSidecar implements RuntimeSidecarLink {
         if (this.compactError) throw this.compactError;
         return { accepted: true } as T;
       case "agent.abort":
+        this.running = false;
         return { ok: true } as T;
       case "agent.stop":
         return { requested: this.running } as T;
@@ -206,6 +222,168 @@ async function settle(): Promise<void> {
   for (let index = 0; index < 5; index += 1) await new Promise((resolve) => setImmediate(resolve));
 }
 
+function holdNextCall(link: FakeHost | FakeSidecar, method: string) {
+  let entered!: () => void;
+  let release!: () => void;
+  const reached = new Promise<void>((resolve) => { entered = resolve; });
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  link.beforeCall = async (calledMethod) => {
+    if (calledMethod !== method) return;
+    link.beforeCall = undefined;
+    entered();
+    await released;
+  };
+  return { reached, release };
+}
+
+describe("RuntimeService per-turn permission ceiling", () => {
+  const phone = { subject: "lan:phone", roles: ["controller" as const], pairedDevice: false };
+
+  it("records the ceiling on the durable Host turn instead of the runtime prompt", async () => {
+    const { host, sidecar, service } = build();
+    host.session = { ...host.session, permissionMode: "auto" };
+    await service.prompt({ sessionId: "s1", content: "from phone", effectivePermissionMode: "ask", permissionCeiling: "ask", principal: phone });
+    expect(host.calls.find((call) => call.method === "session.beginTurn")?.params.permissionCeiling).toBe("ask");
+    expect(sidecar.calls.find((call) => call.method === "agent.prompt")?.params).not.toHaveProperty("permissionMode");
+    await service.prompt({ sessionId: "s2", content: "from desktop", effectivePermissionMode: "auto", principal: owner });
+    expect(host.calls.filter((call) => call.method === "session.beginTurn")[1]?.params).not.toHaveProperty("permissionCeiling");
+    await service.dispose();
+  });
+
+  it("starts nothing when the Host does not confirm the ceiling", async () => {
+    const { host, sidecar, service, ended } = build();
+    host.ignoreCeiling = true;
+    await expect(service.prompt({ sessionId: "s1", content: "from phone", effectivePermissionMode: "ask", permissionCeiling: "ask", principal: phone }))
+      .rejects.toMatchObject({ errorCode: "PERMISSION_CEILING_UNAVAILABLE" });
+    expect(sidecar.calls.some((call) => call.method === "agent.prompt")).toBe(false);
+    expect(host.calls.some((call) => call.method === "session.appendMessage")).toBe(false);
+    expect(host.calls.find((call) => call.method === "session.endTurn")?.params)
+      .toMatchObject({ turnId: "turn-1", status: "error", errorCode: "PERMISSION_CEILING_UNAVAILABLE" });
+    expect(ended).toEqual([expect.objectContaining({ turnId: "turn-1" })]);
+    expect(service.isBusy("s1")).toBe(false);
+    await service.dispose();
+  });
+});
+
+describe("RuntimeService startup cancellation", () => {
+  for (const targeted of [false, true]) {
+    it.each([
+      ["host", "settings.get"],
+      ["host", "session.beginTurn"],
+      ["host", "session.appendMessage"],
+      ["sidecar", "agent.prompt"],
+    ] as const)(`settles a ${targeted ? "named" : "session"} abort after %s %s admission`, async (link, method) => {
+      const fixture = build();
+      const { host, sidecar, service, ended } = fixture;
+      const gate = holdNextCall(fixture[link], method);
+      const starting = service.prompt({ sessionId: "s1", content: "hello", effectivePermissionMode: "ask", principal: owner });
+      await gate.reached;
+      const stopping = service.abort("s1", targeted ? "turn-1" : undefined);
+      try {
+        await settle();
+      } finally {
+        gate.release();
+      }
+      await Promise.all([starting, stopping]);
+      expect(sidecar.running).toBe(false);
+      expect(service.isBusy("s1")).toBe(false);
+      expect(ended).toEqual([expect.objectContaining({ turnId: "turn-1", reason: "aborted" })]);
+      expect(host.calls.filter((call) => call.method === "session.endTurn")).toHaveLength(1);
+
+      // The abort acknowledgement is the boundary after which a new input may
+      // start; it must not inherit the canceled admission or its terminal event.
+      await expect(service.prompt({ sessionId: "s1", content: "follow-up", effectivePermissionMode: "ask", principal: owner }))
+        .resolves.toEqual({ turnId: "turn-2" });
+      expect(sidecar.running).toBe(true);
+      await service.dispose();
+    });
+  }
+
+  it("preserves an admission failure and releases the session for the next input", async () => {
+    const { host, sidecar, service, ended } = build();
+    host.failAppend = true;
+    const gate = holdNextCall(host, "session.appendMessage");
+    const starting = service.prompt({ sessionId: "s1", content: "hello", effectivePermissionMode: "ask", principal: owner });
+    const failedStart = expect(starting).rejects.toThrow("disk full");
+    await gate.reached;
+    const stopping = service.abort("s1");
+    await settle();
+    gate.release();
+    await Promise.all([failedStart, stopping]);
+    expect(sidecar.calls.some((call) => call.method === "agent.prompt")).toBe(false);
+    expect(service.isBusy("s1")).toBe(false);
+    expect(ended).toHaveLength(1);
+    host.failAppend = false;
+    await expect(service.prompt({ sessionId: "s1", content: "retry", effectivePermissionMode: "ask", principal: owner }))
+      .resolves.toEqual({ turnId: "turn-2" });
+    await service.dispose();
+  });
+
+  it.each([
+    ["host", "plans.claimExecution"],
+    ["sidecar", "agent.executeApprovedPlan"],
+  ] as const)("cancels an approved plan still being admitted at %s %s", async (link, method) => {
+    const fixture = build();
+    const { host, sidecar, service, ended } = fixture;
+    const dispatcher = new PlanExecutionDispatcher({
+      getHost: () => host, getSidecar: () => sidecar, launch, runtime: service, log: () => {},
+    });
+    const gate = holdNextCall(fixture[link], method);
+    const starting = dispatcher.dispatchApprovedPlan({
+      id: "execution-1", proposalId: "proposal-1", sessionId: "s1", state: "queued",
+      title: "Approved work", plan: "Work", question: "Proceed?", targetPermissionMode: "ask",
+      artifact: { relativePath: ".pi/plan/approved.md", sha256: "a".repeat(64), sizeBytes: 4 },
+    });
+    await gate.reached;
+    const stopping = service.abort("s1");
+    await settle();
+    gate.release();
+    await Promise.all([starting, stopping]);
+    await settle();
+    expect(sidecar.running).toBe(false);
+    expect(ended).toEqual([expect.objectContaining({ turnId: "turn-1", reason: "aborted" })]);
+    expect(host.calls.filter((call) => call.method === "plans.finishExecution")).toEqual([
+      { method: "plans.finishExecution", params: { executionId: "execution-1", status: "interrupted", errorCode: "TURN_ABORTED" } },
+    ]);
+    dispatcher.dispose();
+    await service.dispose();
+  });
+
+  it("locks an active turn's abort reason before a racing terminal event", async () => {
+    const { sidecar, service, ended } = build();
+    const { turnId } = await service.prompt({ sessionId: "s1", content: "hello", effectivePermissionMode: "ask", principal: owner });
+    const stopping = service.abort("s1", turnId);
+    sidecar.notify?.("agent.event", { sessionId: "s1", turnId, ts: 1, event: { type: "agent_end", messageIds: [] } });
+    await stopping;
+    await settle();
+    expect(ended).toEqual([expect.objectContaining({ turnId, reason: "aborted" })]);
+    await service.dispose();
+  });
+
+  it("keeps a pending abort ahead of the next input without blocking other sessions", async () => {
+    const { host, sidecar, service } = build();
+    await service.prompt({ sessionId: "s1", content: "first", effectivePermissionMode: "ask", principal: owner });
+    const gate = holdNextCall(sidecar, "agent.abort");
+    const stopping = service.abort("s1", "turn-1");
+    await gate.reached;
+    const next = service.prompt({ sessionId: "s1", content: "next", effectivePermissionMode: "ask", principal: owner });
+    const staleStop = service.abort("s1", "turn-1");
+    try {
+      await expect(service.prompt({ sessionId: "s2", content: "independent", effectivePermissionMode: "ask", principal: owner }))
+        .resolves.toEqual({ turnId: "turn-2" });
+    } finally {
+      gate.release();
+    }
+    await stopping;
+    await expect(next).resolves.toEqual({ turnId: "turn-3" });
+    await staleStop;
+    expect(service.activeTurnId("s1")).toBe("turn-3");
+    expect(service.activeTurnId("s2")).toBe("turn-2");
+    expect(host.calls.filter((call) => call.method === "session.endTurn")).toHaveLength(1);
+    await service.dispose();
+  });
+});
+
 describe("RuntimeService prompt lifecycle", () => {
   it("opens a durable turn, persists the user row, then starts the runtime under that turn id", async () => {
     const { host, sidecar, service, events } = build();
@@ -224,6 +402,31 @@ describe("RuntimeService prompt lifecycle", () => {
     const userRow = (events[0]!.event as { message: UiMessage }).message;
     expect(userRow.role).toBe("user");
     expect(host.messages.get("s1")?.[0]?.id).toBe(userRow.id);
+  });
+
+  it("persists and sends the frozen Host delivery, even if the queued preview is stale", async () => {
+    const { host, service, sidecar } = build();
+    const sources = ["Layout", "Keyboard"].map((sourceTitle, i) => ({
+      sourceTitle, sourceSessionId: `worker-${i}`, messageId: `receipt-${i}`, replyToMessageId: `task-${i}`,
+    }));
+    const origin = { ...sources[0]!, targetSessionId: "s1", kind: "completion" as const, completionSources: sources };
+    host.delivery = { content: "Layout · completed\nChecked.\n\nKeyboard · failed\nFocus missing.", origin };
+    await service.prompt({ sessionId: "s1", sessionMessageId: "dispatch", content: "stale preview", effectivePermissionMode: "ask", principal: owner });
+    expect(host.calls.find(c => c.method === "session.beginTurn")?.params.sessionMessageId).toBe("dispatch");
+    expect(host.messages.get("s1")).toEqual([expect.objectContaining({ content: host.delivery.content, sessionMessage: origin })]);
+    expect(sidecar.calls.find(c => c.method === "agent.prompt")?.params).toMatchObject({ content: host.delivery.content, sessionMessage: origin });
+    await service.dispose();
+  });
+
+  it("closes a turn missing its claimed input without persisting or running the preview", async () => {
+    const { host, service, sidecar } = build();
+    await expect(service.prompt({ sessionId: "s1", sessionMessageId: "dispatch", content: "not authoritative", effectivePermissionMode: "ask", principal: owner }))
+      .rejects.toMatchObject({ errorCode: "CONFLICT" });
+    expect(host.calls.find(c => c.method === "session.endTurn")?.params).toMatchObject({ turnId: "turn-1", status: "error" });
+    expect(host.messages.has("s1")).toBe(false);
+    expect(sidecar.calls.some(c => c.method === "agent.prompt")).toBe(false);
+    expect(service.isBusy("s1")).toBe(false);
+    await service.dispose();
   });
 
   it("keeps a client-chosen UUID as the durable user row id", async () => {

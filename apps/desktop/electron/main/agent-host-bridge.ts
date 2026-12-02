@@ -2,6 +2,8 @@ import {
   AgentHost,
   RacpError,
   TRUSTED_MODE_ORIGIN,
+  TRUSTED_BACKGROUND_CONTINUATION,
+  type TrustedBackgroundContinuation,
   type TrustedModeOrigin,
   type ApprovalPort,
   type Principal,
@@ -15,6 +17,7 @@ import {
   createHostQueueStore,
   createHostSessionPort,
   listPendingToolRequests,
+  sessionMessageIdForPrompt,
 } from "@pi-desktop/host-runtime";
 import type {
   AgentEventEnvelope,
@@ -28,6 +31,8 @@ import type {
   RacpPermissionMode,
 } from "@pi-desktop/shared";
 import { IPC, isGlobalPermissionMode } from "@pi-desktop/shared";
+import { publishLanAgentEvent } from "./lan-webui/agent-tap";
+import { backgroundContinuationRequest } from "./runtime/background-continuations";
 import { modeContinuationRequest } from "./runtime/mode-runs";
 
 type IpcInvoke = (channel: string, args: readonly unknown[]) => Promise<unknown>;
@@ -106,20 +111,12 @@ export function createAgentHostBridge(options: AgentHostBridgeOptions) {
 
   const runtime: RuntimePort = {
     async prompt(request: TurnStartRequest) {
+      const dispatchId = sessionMessageIdForPrompt(request);
       try {
         const summary = await sessions.get(request.sessionId);
-        // A per-turn ceiling that would WIDEN the session's stored mode is a
-        // real escalation attempt — e.g. a remote viewer whose principal is
-        // subject to `remoteMaxPermissionMode: "ask"` should never be able to
-        // run a turn at `auto`. Refuse before the sidecar sees the request.
-        //
-        // A NARROWER ceiling (or the same mode) is safe to accept: it can only
-        // reduce what the turn is allowed to do. The runtime still uses the
-        // session's stored mode when it enforces tool decisions, so a narrower
-        // request is not yet honoured turn-locally — that is the R1 leftover
-        // waiting on host-core to accept a `permissionMode` override on
-        // `session.beginTurn`. We plumb the parameter end-to-end anyway so the
-        // enforcement gate can flip on without another wire change.
+        // A per-turn mode that would WIDEN the session's stored mode is a
+        // real escalation attempt — e.g. a queued remote turn whose session
+        // was lowered after admission. Refuse before the sidecar sees it.
         if (
           summary &&
           summary.permissionMode !== request.effectivePermissionMode &&
@@ -136,37 +133,40 @@ export function createAgentHostBridge(options: AgentHostBridgeOptions) {
             },
           );
         }
-        const permissionModeOverride =
-          summary && summary.permissionMode !== request.effectivePermissionMode
-            ? request.effectivePermissionMode
-            : undefined;
+        // A principal bound by the remote ceiling (a paired LAN browser) has
+        // it recorded on the durable turn; host-core then applies it to every
+        // tool decision of that turn, including its delegates.
         const promptRequest = {
           sessionId: request.sessionId,
           content: request.content,
-          ...(request.sessionMessageId ? { sessionMessageId: request.sessionMessageId } : {}),
+          ...(request.startGoal === undefined ? {} : { startGoal: request.startGoal }),
+          ...(dispatchId ? { sessionMessageId: dispatchId } : {}),
           ...(request.userMessageId ? { messageId: request.userMessageId } : {}),
           ...(request.voiceOrigin ? { voiceOrigin: request.voiceOrigin } : {}),
           ...(request.attachments ? { attachments: request.attachments } : {}),
-          ...(permissionModeOverride ? { permissionMode: permissionModeOverride } : {}),
+          ...(request.permissionCeiling ? { permissionMode: request.permissionCeiling } : {}),
         };
         // The in-process invoke keeps object identity, so the mode run origin
         // reaches the prompt handler without any serializable field.
         const modeOrigin = request[TRUSTED_MODE_ORIGIN];
+        const background = request[TRUSTED_BACKGROUND_CONTINUATION];
+        if (background) backgroundContinuationRequest(promptRequest, background);
         const result = (await options.invoke(options.channels.agentPrompt, [
           modeOrigin ? modeContinuationRequest(promptRequest, modeOrigin) : promptRequest,
         ])) as { accepted?: boolean; turnId: string };
         return { turnId: result.turnId };
       } catch (error) {
-        if (request.sessionMessageId) {
+        if (dispatchId) {
           try {
             await requireHost().call("session.collaboration.fail", {
-              messageId: request.sessionMessageId,
+              sessionId: request.sessionId,
+              messageId: dispatchId,
               error: error instanceof Error ? error.message : String(error),
             });
           } catch (persistenceError) {
             options.log("warn", "collaboration dispatch failure persistence failed", {
               sessionId: request.sessionId,
-              messageId: request.sessionMessageId,
+              messageId: dispatchId,
               error: String(persistenceError),
             });
           }
@@ -180,15 +180,14 @@ export function createAgentHostBridge(options: AgentHostBridgeOptions) {
      * Alt+Enter uses, so admission, attachments, and persistence are unchanged.
      */
     async steer(request: TurnSteerRequest) {
+      if (request.sessionMessageId !== undefined) return { accepted: false };
       try {
         const result = (await options.invoke(options.channels.agentSteer, [
           {
             sessionId: request.sessionId,
             expectedTurnId: request.turnId,
             content: request.content,
-            ...((request.userMessageId ?? request.sessionMessageId)
-              ? { messageId: request.userMessageId ?? request.sessionMessageId }
-              : {}),
+            ...(request.userMessageId ? { messageId: request.userMessageId } : {}),
             ...(request.voiceOrigin ? { voiceOrigin: request.voiceOrigin } : {}),
             ...(request.attachments ? { attachments: request.attachments } : {}),
           },
@@ -282,49 +281,51 @@ export function createAgentHostBridge(options: AgentHostBridgeOptions) {
 
   /** The desktop's queue operations, all under the owner principal. */
   const queue = {
-    async push(request: AgentQueuePushRequest): Promise<QueuedTurnSummary> {
-      const result = await forIpc(() =>
-        agentHost.startTurn(DESKTOP_PRINCIPAL, {
-          sessionId: request.sessionId,
-          admission: "queue",
-            ...(request.idempotencyKey ? { idempotencyKey: request.idempotencyKey } : {}),
-          input: {
-            text: request.content,
-            ...(request.sessionMessageId ? { sessionMessageId: request.sessionMessageId } : {}),
-            ...(request.userMessageId ? { userMessageId: request.userMessageId } : {}),
-            ...(request.voiceOrigin ? { voiceOrigin: request.voiceOrigin } : {}),
-            ...(request.attachments ? { attachments: request.attachments } : {}),
-          },
-          context: { requestId: `desktop-queue-${Date.now().toString(36)}` },
-        }),
-      );
+    async push(request: AgentQueuePushRequest, onGoalAccepted?: () => Promise<void>): Promise<QueuedTurnSummary> {
+      const params = {
+        sessionId: request.sessionId,
+        admission: "queue" as const,
+        ...(request.idempotencyKey ? { idempotencyKey: request.idempotencyKey } : {}),
+        input: {
+          text: request.content,
+          startGoal: request.startGoal === true,
+          ...(request.sessionMessageId ? { sessionMessageId: request.sessionMessageId } : {}),
+          ...(request.userMessageId ? { userMessageId: request.userMessageId } : {}),
+          ...(request.voiceOrigin ? { voiceOrigin: request.voiceOrigin } : {}),
+          ...(request.attachments ? { attachments: request.attachments } : {}),
+        },
+        context: { requestId: `desktop-queue-${Date.now().toString(36)}` },
+      };
+      const result = await forIpc(() => request.startGoal
+        ? agentHost.enqueueTurn(DESKTOP_PRINCIPAL, params, async () => {
+          try {
+            await onGoalAccepted?.();
+          } catch (error) {
+            // Acceptance is already durable. Keep the queued Goal available;
+            // dispatch rechecks replacement before starting its new run.
+            options.log("warn", "accepted Goal replacement could not interrupt its predecessor", { sessionId: request.sessionId, error: String(error) });
+          }
+        })
+        : agentHost.startTurn(DESKTOP_PRINCIPAL, params));
       const entry = agentHost.queueEntries(request.sessionId).find((candidate) => candidate.turn.id === result.turn.id);
-      return entry
-        ? toQueueSummary(entry)
-        : {
-            id: result.turn.id,
-            sessionId: request.sessionId,
-            content: request.content,
-            ...(request.sessionMessageId ? { sessionMessageId: request.sessionMessageId } : {}),
-            ...(request.userMessageId ? { userMessageId: request.userMessageId } : {}),
-            ...(request.voiceOrigin ? { voiceOrigin: request.voiceOrigin } : {}),
-            ...(request.attachments ? { attachments: request.attachments } : {}),
-            position: 0,
-            createdAt: new Date().toISOString(),
-          };
+      return entry ? toQueueSummary(entry) : {
+        id: result.turn.id,
+        sessionId: request.sessionId,
+        content: request.content,
+        ...(request.startGoal ? { startGoal: true } : {}),
+        ...(request.sessionMessageId ? { sessionMessageId: request.sessionMessageId } : {}),
+        ...(request.userMessageId ? { userMessageId: request.userMessageId } : {}),
+        ...(request.voiceOrigin ? { voiceOrigin: request.voiceOrigin } : {}),
+        ...(request.attachments ? { attachments: request.attachments } : {}),
+        position: 0,
+        createdAt: new Date().toISOString(),
+      };
     },
     list(sessionId: string): QueuedTurnSummary[] {
       return agentHost.queueEntries(sessionId).map(toQueueSummary);
     },
     async remove(turnId: string): Promise<void> {
-      const turn = agentHost.getTurn(turnId);
-      const entry = agentHost.queueEntries(turn.sessionId).find((candidate) => candidate.turn.id === turnId);
-      if (entry?.sessionMessageId) {
-        await requireHost().call("session.collaboration.cancel", {
-          sessionId: turn.sessionId,
-          messageId: entry.sessionMessageId,
-        });
-      }
+      // Host queue removal cancels every remaining receipt in the same transaction.
       await forIpc(() => agentHost.cancelTurn(DESKTOP_PRINCIPAL, turnId));
     },
     async cancelSessionMessage(sessionId: string, messageId: string): Promise<boolean> {
@@ -348,6 +349,14 @@ export function createAgentHostBridge(options: AgentHostBridgeOptions) {
      * turns. It never queues: a busy session or queued user input wins, and
      * that turn's settlement continues the run.
      */
+    startBackgroundContinuation(sessionId: string, continuation: TrustedBackgroundContinuation) {
+      return agentHost.startTurn(DESKTOP_PRINCIPAL, {
+        [TRUSTED_BACKGROUND_CONTINUATION]: continuation,
+        sessionId, admission: "reject_if_busy",
+        input: { text: "Background job result ready" },
+        context: { requestId: `background-continuation-${continuation.id}` },
+      });
+    },
     startModeContinuation(sessionId: string, origin: TrustedModeOrigin, content: string) {
       return forIpc(() => agentHost.startTurn(DESKTOP_PRINCIPAL, {
         [TRUSTED_MODE_ORIGIN]: origin,
@@ -491,10 +500,12 @@ export function createAgentHostBridge(options: AgentHostBridgeOptions) {
         ? (outcome.permissionMode as RacpPermissionMode)
         : undefined;
       try {
+        const request = agentHost.approvals.get(approvalId);
         agentHost.settleApprovalExternally(approvalId, {
           ...(outcome.decision ? { decision: outcome.decision } : {}),
           ...(permissionMode ? { permissionMode } : {}),
         });
+        if (request?.kind === "tool") publishLanAgentEvent({ sessionId: request.sessionId, approvalResolved: true });
       } catch (error) {
         options.log("warn", "agent host settle failed", { approvalId, error: String(error) });
       }

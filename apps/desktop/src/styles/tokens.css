@@ -105,6 +105,9 @@
   --ds-accent-soft: var(--gray-300);
   /* Focus rings / resize affordances. Tied to the accent so themes stay monochrome. */
   --ds-focus: var(--ds-accent);
+  /* Cameras need the same dark modules on a light background in both themes. */
+  --ds-qr-background: var(--gray-0);
+  --ds-qr-foreground: var(--gray-1000);
   /* Settings fields and shared inset searches keep their built-in tones. */
   --ds-settings-field-bg: #212121;
   --ds-settings-nav-active: color-mix(in oklab, var(--gray-0) 10%, transparent);
@@ -177,6 +180,7 @@
      cannot drift away from the viewport-fixed toggle. */
   --ds-work-panel-toggle-size: 28px;
   --ds-work-panel-toggle-inset: 12px;
+  --ds-work-panel-toggle-right: var(--ds-work-panel-toggle-inset);
   /* The one gap between adjacent controls in the panel header row: the tab
      strip to the action group, between `+` and maximize, and — through the
      lane reserve that spends this token — between that group and the
@@ -211,6 +215,12 @@
   --motion-duration-fast: 150ms;
   --motion-duration-normal: 200ms;
   --motion-duration-slow: 300ms;
+  /* The one duration outside the ramp above (D679): the boot animation's
+     reveal is the end of a cinematic, not a control answering a click, so it
+     is sized in that register instead of the in-flow feedback register. It is
+     used only by .startup-animation and must stay matched to
+     STARTUP_ANIMATION_REVEAL_MS in @pi-desktop/shared. */
+  --motion-startup-reveal: 1000ms;
   --motion-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --motion-ease-in: cubic-bezier(0.4, 0, 1, 1);
   --motion-ease-standard: cubic-bezier(0.2, 0, 0, 1);

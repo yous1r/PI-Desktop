@@ -1,5 +1,3 @@
-import type { LocalResourceGrant } from "./local-resource-grant";
-import type { WorkspaceExecutionContext } from "@pi-desktop/shared";
 import {
   session,
   shell,
@@ -9,6 +7,11 @@ import {
 } from "electron";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import type { WorkspaceExecutionContext } from "@pi-desktop/shared";
+import type { LocalResourceGrant } from "./local-resource-grant";
+import { builtinWindowBackground } from "@pi-desktop/shared";
+import { PLUGIN_VIEW_ACTIVATE, PLUGIN_VIEW_STANDBY_QUERY } from "../shared/plugin-view-standby";
+import type { PluginViewSelection } from "@pi-desktop/plugin-sdk";
 import { getModuleDirectory } from "./module-path";
 import { parseAllowedExternalUrl } from "./safe-open-external";
 import { PanelSenders, pageGoneWithin } from "./plugin-panel-senders";
@@ -24,12 +27,14 @@ import {
   type PluginViewBounds,
 } from "./plugin-view-bounds";
 import { normalizePluginViewScale, pluginViewZoom } from "./plugin-view-scale";
+import { pluginViewContextGone, type PluginViewContext } from "./plugin-view-scope";
 import {
   applyPluginEgressPolicy,
   pluginSessionPartition,
   type PluginPanelBlockedRequest,
 } from "./plugin-panel-host";
 import {
+  PLUGIN_PANEL_COMPOSER_FILE_LINES_ARGUMENT,
   PLUGIN_PANEL_EMBEDDED_ARGUMENT,
   PLUGIN_PANEL_LOCALE_ARGUMENT_PREFIX,
   type PluginPanelTheme,
@@ -61,17 +66,23 @@ export { PLUGIN_VIEW_LOCATION_EVENT, PLUGIN_VIEW_LOCATION_PARAM, viewEntryUrl };
 /** Live views kept warm; the least recently shown one is evicted past this. */
 const MAX_LIVE_VIEWS = 4;
 
-export type PluginViewOpenRequest = {
-  localResource?: LocalResourceGrant;
-  context?: WorkspaceExecutionContext;
+type WorkspaceViewOwner = {
+  context: WorkspaceExecutionContext;
   sessionId?: string;
   tabId?: string;
+  localResource?: LocalResourceGrant;
+};
+
+export type PluginViewOpenRequest = {
+  /** Main-captured workspace authority, distinct from the page's declared scope. */
+  owner?: WorkspaceViewOwner;
   pluginId: string;
   viewId: string;
   locale: string;
   theme: PluginPanelTheme;
   /** Absolute path to the view's HTML entry. */
   htmlPath: string;
+  composerFileLines?: boolean;
   /** Egress allowlist from `manifest.net.domains`. */
   netDomains?: readonly string[];
   /** The install-time `net.anyHost` grant, passed through to the egress policy. */
@@ -89,6 +100,14 @@ export type PluginViewOpenRequest = {
    * instead and never receives this.
    */
   location?: string;
+  selection?: PluginViewSelection & { isCurrentSession: () => boolean };
+  /**
+   * Which page of a scoped view this is (`contributes.views[].scope`): one per
+   * project or per conversation. Absent for the single page of a global view.
+   */
+  instance?: string;
+  /** The project or conversation the page serves; written into its entry URL. */
+  context?: PluginViewContext;
 };
 
 export type { PluginViewBounds };
@@ -96,8 +115,11 @@ export type { PluginViewBounds };
 type LiveView = {
   key: string;
   surfaceId: string;
-  viewId: string;
+  owner?: WorkspaceViewOwner;
   pluginId: string;
+  viewId: string;
+  instance?: string;
+  context?: PluginViewContext;
   view: WebContentsView;
   /** Absolute path to this view's HTML entry; its URL is rebuilt from it. */
   htmlPath: string;
@@ -111,35 +133,42 @@ type LiveView = {
   location: string | null;
   /** False until the first document finished loading. */
   loaded: boolean;
+  standby?: PluginViewOpenRequest;
+  selection?: PluginViewOpenRequest["selection"];
 };
 
 export function pluginViewKey(pluginId: string, viewId: string): string {
   return `${pluginId}/${viewId}`;
 }
 
+/** Declared scope chooses the page; a workspace backend further partitions it by immutable owner. */
+function liveViewKey(pluginId: string, viewId: string, instance?: string, owner?: WorkspaceViewOwner): string {
+  const binding = owner && [owner.context.authority.kind,
+    owner.context.authority.kind === "remote" ? owner.context.authority.hostKey : null,
+    owner.context.workspaceId, owner.context.generation, owner.sessionId, owner.tabId];
+  return JSON.stringify([pluginId, viewId, instance, binding]);
+}
+
 export class PluginViewHost {
   private views = new Map<string, LiveView>();
-  private readonly selected = new Map<string, string>();
-  private readonly contexts = new Map<number, { context: WorkspaceExecutionContext; sessionId?: string; localResource?: LocalResourceGrant }>();
+  private readonly owners = new Map<number, WorkspaceViewOwner>();
 
-  contextForSender(senderId: number): { context: WorkspaceExecutionContext; sessionId?: string; localResource?: LocalResourceGrant } | undefined {
-    return this.contexts.get(senderId);
+  contextForSender(senderId: number): WorkspaceViewOwner | undefined {
+    return this.owners.get(senderId);
   }
 
-  private selectedKey(pluginId: string, viewId: string): string {
-    const publicKey = pluginViewKey(pluginId, viewId);
-    return this.selected.get(publicKey) ?? publicKey;
-  }
-  private surfaceKey(pluginId: string, viewId: string, surfaceId?: string): string | undefined {
-    if (surfaceId) return [...this.views.values()].find(entry => entry.surfaceId === surfaceId && entry.pluginId === pluginId && entry.viewId === viewId)?.key;
-    const key = this.selectedKey(pluginId, viewId);
-    const entry = this.views.get(key);
-    // Legacy callers may only address an unbound desktop surface.
-    return entry && !this.contexts.has(entry.view.webContents.id) ? key : undefined;
+  private addressedView(pluginId: string, viewId: string, surfaceId?: string, instance?: string): LiveView | undefined {
+    if (surfaceId !== undefined) {
+      return [...this.views.values()].find(entry =>
+        entry.surfaceId === surfaceId && entry.pluginId === pluginId && entry.viewId === viewId);
+    }
+    // Legacy callers can address only the unbound page of this exact scope.
+    return this.views.get(liveViewKey(pluginId, viewId, instance));
   }
   private window: BrowserWindow | null = null;
   /** The one view currently attached to the window, if any. */
   private visibleKey: string | null = null;
+  private wantedKey: string | null = null;
   private bounds: PluginViewBounds = { x: 0, y: 0, width: 0, height: 0 };
   /** Last CSS-pixel rect from the renderer, so zoom changes can rescale. */
   private lastCssBounds: PluginViewBounds | null = null;
@@ -191,8 +220,9 @@ export class PluginViewHost {
   broadcast(event: string, payload: unknown, filter?: (pluginId: string) => boolean): void {
     const channel = `pi-plugin-panel-event:${event}`;
     for (const entry of this.views.values()) {
+      if (entry.standby) continue;
+      if (entry.owner && (event === "workspace:changed" || event === "session:activated")) continue;
       if (filter && !filter(entry.pluginId)) continue;
-      if (this.contexts.has(entry.view.webContents.id) && (event === "workspace:changed" || event === "session:activated")) continue;
       const wc = entry.view.webContents;
       if (wc.isDestroyed()) continue;
       try {
@@ -245,10 +275,15 @@ export class PluginViewHost {
     this.zoomListener = null;
   }
 
-  /** Whether a live web contents exists for this view. */
-  has(pluginId: string, viewId: string, surfaceId?: string): boolean {
-    const key = this.surfaceKey(pluginId, viewId, surfaceId);
-    return key !== undefined && this.views.has(key);
+  /** Whether a live web contents exists for this addressed view. */
+  has(pluginId: string, viewId: string, surfaceId?: string, instance?: string): boolean {
+    return this.addressedView(pluginId, viewId, surfaceId, instance) !== undefined;
+  }
+
+  isVisibleViewSender(senderId: number | undefined, key: string): boolean {
+    const entry = this.visibleKey ? this.views.get(this.visibleKey) : undefined;
+    return !!entry && senderId !== undefined && entry.view.webContents.id === senderId &&
+      pluginViewKey(entry.pluginId, entry.viewId) === key;
   }
 
   /**
@@ -257,6 +292,12 @@ export class PluginViewHost {
    */
   pluginIdForSender(senderId: number): string | null {
     return this.senders.pluginFor(senderId);
+  }
+
+  /** Allocate and load trusted chrome without a location, sender grant or attachment. */
+  prewarm(request: Omit<PluginViewOpenRequest, "location" | "selection">): void {
+    if (!request.owner && this.views.size < MAX_LIVE_VIEWS &&
+        !this.has(request.pluginId, request.viewId, undefined, request.instance)) this.createEntry(request, true);
   }
 
   /**
@@ -270,45 +311,95 @@ export class PluginViewHost {
    * not discarded by navigation.
    */
   open(request: PluginViewOpenRequest): string {
-    const publicKey = pluginViewKey(request.pluginId, request.viewId);
-    const context = request.context;
-    const key = context ? JSON.stringify([publicKey, context.authority, context.workspaceId, context.generation, request.sessionId, request.tabId]) : publicKey;
-    this.selected.set(publicKey, key);
-    const location = normalizeLocation(request.location);
-    const existing = this.views.get(key);
-    if (existing) {
-      if(context) this.contexts.set(existing.view.webContents.id,{context,sessionId:request.sessionId,...(request.localResource ? {localResource:request.localResource} : {})});
-      existing.usedAt = ++this.clock;
-      this.deliverLocation(existing, location);
-      return existing.surfaceId;
+    const { pluginId, viewId, instance, owner } = request;
+    const key = liveViewKey(pluginId, viewId, instance, owner);
+    const standbyKey = liveViewKey(pluginId, viewId, instance);
+    // A standby document is inert and can take its first owner only when its
+    // entry URL already names the same declared scope. Active pages never move.
+    const standby = this.views.get(standbyKey);
+    const existing = this.views.get(key) ?? (standby?.standby ? standby : undefined);
+    if (!existing) return this.createEntry(request, false);
+    const warm = existing.standby;
+    if (warm && (
+      !existing.loaded || warm.htmlPath !== request.htmlPath || warm.theme !== request.theme || warm.locale !== request.locale ||
+      warm.composerFileLines !== request.composerFileLines || warm.netAnyHost !== request.netAnyHost ||
+      JSON.stringify(warm.netDomains) !== JSON.stringify(request.netDomains) ||
+      viewEntryUrl(warm.htmlPath, null, warm.context) !== viewEntryUrl(request.htmlPath, null, request.context)
+    )) {
+      this.destroy(existing.key);
+      return this.createEntry(request, false);
     }
+    if (owner) {
+      existing.owner = owner;
+      this.owners.set(existing.view.webContents.id, owner);
+    }
+    if (warm) {
+      this.views.delete(existing.key);
+      existing.key = key;
+      existing.context = request.context;
+      existing.standby = undefined;
+      this.views.set(key, existing);
+      this.senders.register(existing.view.webContents.id, pluginId);
+      existing.view.webContents.send(PLUGIN_VIEW_ACTIVATE);
+    }
+    existing.usedAt = ++this.clock;
+    existing.selection = request.selection;
+    const location = normalizeLocation(request.location);
+    this.deliverLocation(existing, location);
+    this.deliverSelection(existing);
+    return existing.surfaceId;
+  }
+
+  private createEntry(request: PluginViewOpenRequest, standby: boolean): string {
+    const key = liveViewKey(request.pluginId, request.viewId, request.instance, request.owner);
     const view = this.createView(request);
     const entry: LiveView = {
       key,
       surfaceId: randomUUID(),
+      owner: request.owner,
       pluginId: request.pluginId,
       viewId: request.viewId,
+      ...(request.instance ? { instance: request.instance } : {}),
+      ...(request.context ? { context: request.context } : {}),
       view,
       htmlPath: request.htmlPath,
       usedAt: ++this.clock,
-      location,
+      location: normalizeLocation(request.location),
+      standby: standby ? request : undefined,
       loaded: false,
+      selection: request.selection,
     };
     this.views.set(key, entry);
     // A docked view can call the bridge from its first script, so its identity is
     // registered before the document loads and released only when the page is
     // gone — never when the host merely drops the cached surface around it.
     const senderId = view.webContents.id;
-    this.senders.register(senderId, request.pluginId);
-    if (context) this.contexts.set(senderId, { context, sessionId: request.sessionId, ...(request.localResource ? {localResource:request.localResource} : {}) });
+    if (!standby) {
+      this.senders.register(senderId, request.pluginId);
+      if (entry.owner) this.owners.set(senderId, entry.owner);
+    }
     view.webContents.once("destroyed", () => {
       this.senders.release(senderId);
-      this.contexts.delete(senderId);
+      this.owners.delete(senderId);
+      if (this.views.get(entry.key) === entry) this.destroy(entry.key);
+    });
+    view.webContents.once("render-process-gone", () => {
+      if (this.views.get(entry.key) === entry) this.destroy(entry.key);
     });
     view.webContents.once("did-finish-load", () => {
       entry.loaded = true;
+      this.deliverSelection(entry);
+      if (this.wantedKey === entry.key && this.views.get(entry.key) === entry) {
+        this.setVisible(request.pluginId, request.viewId, true, entry.surfaceId);
+      }
     });
-    this.load(entry);
+    if (standby) {
+      const url = new URL(viewEntryUrl(entry.htmlPath, null, entry.context));
+      url.searchParams.set(PLUGIN_VIEW_STANDBY_QUERY, "1");
+      void view.webContents.loadURL(url.href).catch(() => {
+        if (this.views.get(key) === entry && entry.standby) this.destroy(key);
+      });
+    } else this.load(entry);
     this.evictBeyondLimit();
     return entry.surfaceId;
   }
@@ -338,9 +429,19 @@ export class PluginViewHost {
     });
   }
 
+  private deliverSelection(entry: LiveView): void {
+    if (!entry.loaded || !entry.selection) return;
+    const { sessionId, text, isCurrentSession } = entry.selection;
+    entry.selection = undefined;
+    const contents = entry.view.webContents;
+    if (!contents.isDestroyed() && isCurrentSession()) {
+      contents.send("pi-plugin-panel-event:view:selection", { sessionId, text });
+    }
+  }
+
   private load(entry: LiveView): void {
     void entry.view.webContents
-      .loadURL(viewEntryUrl(entry.htmlPath, entry.location))
+      .loadURL(viewEntryUrl(entry.htmlPath, entry.location, entry.context))
       .catch(() => {
         // Load failures surface to the user as the tab's empty state; the view
         // stays cached so a plugin reload can retry into the same slot.
@@ -432,16 +533,18 @@ export class PluginViewHost {
    * implicitly detaches whichever was attached before. That keeps a stale view
    * from lingering above the renderer when the user switches tabs quickly.
    */
-  setVisible(pluginId: string, viewId: string, visible: boolean, surfaceId?: string): void {
-    const key = this.surfaceKey(pluginId, viewId, surfaceId);
-    if (!key) return;
+  setVisible(pluginId: string, viewId: string, visible: boolean, surfaceId?: string, instance?: string): void {
+    const entry = this.addressedView(pluginId, viewId, surfaceId, instance);
+    if (!entry || entry.standby) return;
+    const { key } = entry;
     if (!visible) {
+      if (this.wantedKey === key) this.wantedKey = null;
       if (this.visibleKey === key) this.detachVisible();
       return;
     }
-    const entry = this.views.get(key);
-    if (!entry) return;
     if (this.visibleKey && this.visibleKey !== key) this.detachVisible();
+    this.wantedKey = key;
+    if (!entry.loaded) return;
     entry.usedAt = ++this.clock;
     if (!this.window || this.window.isDestroyed()) return;
     const children = this.window.contentView.children;
@@ -453,9 +556,26 @@ export class PluginViewHost {
     this.emitSurface();
   }
 
-  close(pluginId: string, viewId: string, surfaceId?: string): void {
-    const key = this.surfaceKey(pluginId, viewId, surfaceId);
-    if (key) this.destroy(key);
+  close(pluginId: string, viewId: string, surfaceId?: string, instance?: string): void {
+    const entry = this.addressedView(pluginId, viewId, surfaceId, instance);
+    if (entry) this.destroy(entry.key);
+  }
+
+  /**
+   * Drop every scoped page whose context is gone, across plugins: a deleted
+   * conversation's pages, or every page of a removed project.
+   */
+  closeContext(gone: { sessionId: string } | { projectPath: string }): void {
+    for (const [key, entry] of [...this.views]) {
+      const owner = entry.owner;
+      const workspace = owner?.context;
+      const projectPath = workspace?.authority.kind === "remote"
+        ? "remote-project:" + workspace.projectId
+        : workspace?.roots.find(root => root.primary)?.path;
+      if (pluginViewContextGone(entry.context, gone) ||
+          ("sessionId" in gone && owner?.sessionId === gone.sessionId) ||
+          (projectPath && pluginViewContextGone({ scope: "project", projectPath }, gone))) this.destroy(key);
+    }
   }
 
   /** Drop every view a plugin owns — disable, uninstall, reload, or crash. */
@@ -484,10 +604,9 @@ export class PluginViewHost {
   private destroy(key: string): void {
     const entry = this.views.get(key);
     if (!entry) return;
+    if (this.wantedKey === key) this.wantedKey = null;
     if (this.visibleKey === key) this.detachVisible();
     this.views.delete(key);
-    const publicKey = pluginViewKey(entry.pluginId, entry.viewId);
-    if (this.selected.get(publicKey) === key) this.selected.delete(publicKey);
     if (!entry.view.webContents.isDestroyed()) entry.view.webContents.close();
   }
 
@@ -506,6 +625,7 @@ export class PluginViewHost {
   }
 
   private detachVisible(): void {
+    this.wantedKey = null;
     const entry = this.visibleKey ? this.views.get(this.visibleKey) : null;
     this.visibleKey = null;
     if (entry && this.window && !this.window.isDestroyed()) {
@@ -519,11 +639,7 @@ export class PluginViewHost {
 
   private emitSurface(): void {
     if (!this.onSurface) return;
-    if (!this.visibleKey) {
-      this.onSurface(null);
-      return;
-    }
-    const entry = this.views.get(this.visibleKey);
+    const entry = this.visibleKey ? this.views.get(this.visibleKey) : null;
     if (!entry) {
       this.onSurface(null);
       return;
@@ -575,9 +691,13 @@ export class PluginViewHost {
           `${PLUGIN_PANEL_LOCALE_ARGUMENT_PREFIX}${encodeURIComponent(request.locale)}`,
           `--pi-plugin-panel-theme=${request.theme}`,
           PLUGIN_PANEL_EMBEDDED_ARGUMENT,
+          ...(request.composerFileLines
+            ? [PLUGIN_PANEL_COMPOSER_FILE_LINES_ARGUMENT]
+            : []),
         ],
       },
     });
+    view.setBackgroundColor(builtinWindowBackground(request.theme));
     const wc = view.webContents;
     // A docked view gets exactly one web contents. `window.open` would mint a
     // chromeless window outside the egress policy applied above.

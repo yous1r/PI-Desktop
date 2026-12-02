@@ -55,7 +55,7 @@ calls expire when it completes or is cancelled. Runtime retirement identifies
 completion. App quit gives extensions bounded graceful shutdown while their
 owner services and Host records remain available, before plugin teardown.
 Managed connection requests abort on unload, disable and credential revision
-change. See [spec 17](17-owned-extension-services.md).
+change. See [spec 19](19-owned-extension-services.md).
 
 **Planned:** once the full lifecycle lands, hooks fire in this order:
 
@@ -247,14 +247,14 @@ Default recommendation:
   Development source directories are not deleted; bundled plugin ids cannot be
   uninstalled and may be disabled instead
 
-## Workspace execution amendment (ADR 0340)
+## Workspace execution amendment (ADR 0349)
 
-[Workspace execution](18-workspace-execution.md) is the implemented candidate
+[Workspace execution](20-workspace-execution.md) is the implemented candidate
 contract for optional backend placement, captured workspace/session ownership,
 SDK processes/terminals, MCP placement, resources and disconnect behavior.
 It amends Desktop-only backend assumptions in this document. Omitted execution
 metadata retains legacy behavior. Model/device/renderer integrations and local
 Agent persistence remain on Desktop; native remote execution requires separate
 Host/package consent and is not an OS sandbox. See
-[ADR 0340](../../adr/0340-workspace-plugin-execution.md) for the decision and
-spec 18 for migration, limits and release acceptance requirements.
+[ADR 0349](../../adr/0349-workspace-plugin-execution.md) for the decision and
+spec 20 for migration, limits and release acceptance requirements.

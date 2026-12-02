@@ -244,6 +244,12 @@ type ToolBudgetHealth = {
   `rolledBack`, `alreadyRolledBack`, `conflict`, or `unavailable`.
 
 ### Projects
+- Before upsert, list or removal, reconcile local case/separator aliases proven
+  by filesystem resolution, preserving all session/schedule ownership. Removal
+  prefers the stored selected path; it must not delete another stored project
+  merely because a symlink now resolves there. Missing paths, distinct
+  case-sensitive directories and opaque remote ids are preserved. See storage
+  schema v28 and `E2E-PROJECT-case-alias-upgrade-and-delete`.
 - `projects.list` — returns durable project records ordered pinned-first, then
   by last-opened time; includes records materialized by session imports
 - `projects.create({ path })` — upserts a durable project record without
@@ -280,7 +286,21 @@ type ToolBudgetHealth = {
   are removed, a `primary` outside `folders` is rejected, roots owned by
   another non-legacy group are rejected, and a root with existing chats cannot
   be detached. Removed roots are retained as suppressed historical paths rather
-  than reappearing as standalone legacy groups.
+  than reappearing as standalone legacy groups. When the old root no longer
+  exists on disk, replacing the only root of a legacy or stored single-root
+  group instead relocates its existing project row: the canonical path and
+  path-scoped memory move while the project id, chats, scheduled tasks, and
+  group id remain stable. An empty shadow row at the new path is absorbed; a
+  target with its own chats, tasks, or memory is rejected, and every database
+  change rolls back together on failure. If the old root still exists, the
+  replacement is an ordinary swap and nothing is relocated. The two-step repair
+  (first save the replacement next to the missing root, then save with only
+  the replacement) relocates the same way when exactly one removed root is
+  missing on disk and owns chats, tasks, or memory and the remaining root's
+  project owns none; otherwise removed roots detach as described above. When
+  the active workspace's project is relocated, the host moves the workspace to
+  the new path exactly as `workspace.set` does (hashline anchors are dropped
+  and `currentProjectId` follows).
 - `project.group.memory.get/set({ groupId, entries })` — reads or normalizes
   shared group memory using the existing 32 KiB entry limit.
 - `project.group.instructions.get/set({ groupId, content })` — reads or stores
@@ -324,6 +344,9 @@ to later refresh and inference; the vendor picker does not collect them.
   `inheritPermissionFromSessionId`; when present, the host copies the existing
   session's persisted permission mode atomically, while omission preserves the
   existing `inherit` default. Missing/null thinking level defaults to `off`.
+  Optional `modeSnapshot` is validated for the selected mode and committed with
+  the session atomically. A rejected snapshot or failed insert leaves no partial
+  session or orphan snapshot; omitting it retains legacy creation semantics.
   Optional boolean `fastMode` (ADR 0334) stores the session `/fast` switch;
   missing/null means `false` and a non-boolean returns `INVALID_PARAMS`.
   Optional `isolated: true` (ADR 0329) also requires `projectPath` and gives
@@ -367,6 +390,11 @@ to later refresh and inference; the vendor picker does not collect them.
   branch (discarding unmerged work)
 - `session.getScratchPath` — the session's scratch directory (D114), created
   on demand
+- `session.usageCost({ sessionId })` — read-only cost rollup of the session's
+  `turns.usage_json` ledgers, grouped by `providerId`: `{ sessionId, turnCount,
+  requestCount, providers: [{ providerId?, total, pricedRequests,
+  reportedRequests, unpricedRequests }] }`. No schema change; a missing
+  `sessionId` is `INVALID_PARAMS`.
 - `visualizations.readFragment({ sessionId, fileName })` — private Main-to-Host
   reader for `pi-genui:` documents (D671). No renderer IPC or Plugin SDK method
   is added. Parameters contain only a validated session ID and direct `.html`
@@ -401,12 +429,21 @@ to later refresh and inference; the vendor picker does not collect them.
   invalid modes or levels return
   `INVALID_PARAMS`; mode is `plan | goal | agent` and changing any session
   configuration is allowed only while idle and without a pending/queued/running
-  Plan or Goal record
+  Plan or Goal record. An internal model-only caller may pass
+  `expectedAgentModel: { projectPath, providerId, modelId }` (all three keys
+  required, with `null` for unset values). The Host checks that the session is
+  a local, non-scheduled Agent session matching these values under the same
+  lock as the write. A mismatch is `CONFLICT`; guarded requests cannot also
+  update its mode, permissions, thinking level, or fast mode.
 - `session.moveProject({ sessionId, projectPath })` moves an idle session to a
   project and returns `{ session }` carrying the canonical project path. It
   upserts the project row and updates only `sessions.project_id` and
   `updated_at`; transcript, revisions, artifacts, notifications, and scratch
-  data stay with the session. Blank ids or paths are `INVALID_PARAMS`, an
+  data stay with the session. An explicit `projectPath: null` moves the
+  session out of its project into the temporary group (`project_id` becomes
+  `NULL`, `projectPath` is omitted from the summary); older hosts reject it as
+  `INVALID_PARAMS`. Blank ids, a missing key, or blank paths are
+  `INVALID_PARAMS`, an
   unknown session is `NOT_FOUND`, and a session with a running turn is
   `CONFLICT` so a live agent never switches instruction roots mid-turn.
   An isolated session is refused with `WORKTREE_MOVE_UNSUPPORTED`.
@@ -472,12 +509,14 @@ to later refresh and inference; the vendor picker does not collect them.
   last archive is lost. When the family is present in the durable transcript,
   the prefix in front of the restored branch is taken from there rather than
   from the caller. Surviving messages keep their owning `turn_id`
-- `session.beginTurn({ sessionId, providerId?, modelId?, sessionMessageId? })` —
-  starts one durable turn. When `sessionMessageId` is present, host-core
-  atomically verifies that the queued collaboration delivery targets this
-  session, rechecks its permission ceiling, claims the delivery, and binds the
-  new turn to its message id. A collaboration turn cannot be started from
-  caller-supplied replacement text.
+- `session.beginTurn({ sessionId, providerId?, modelId?, sessionMessageId?, permissionCeiling? })` —
+  starts one durable turn. For a collaboration dispatch, host-core checks the
+  target and permission bound, freezes the queued members, binds them to the
+  turn and removes its queue entry in one transaction. It returns `turnId`,
+  the recorded `permissionCeiling`, and `sessionMessage: { content, origin }`.
+  The runtime uses that input for both transcript and model, never an earlier
+  queue preview or caller-supplied replacement. Ordinary turns have no
+  `sessionMessage` payload.
 - `session.queuePush` / `session.queueList` / `session.queueRemove` /
   `session.queuePrioritize` / `session.queueReorder` — the Host-owned turn queue
   (D386 / ADR 0213 / ADR 0265, schema v18); push is idempotent per principal and
@@ -525,6 +564,15 @@ Electron main after plugin permission and manifest-source checks:
   `sessionsChanged` renderer event; the renderer refreshes the session list,
   and plugins do not emit this UI synchronization event.
 
+`worktree.sessionContext({ sessionId })` is a local, read-only checkout identity
+for the message pane. It accepts no path or revision, returns `null` without a
+project or Git working tree, and never substitutes the parent checkout for a
+missing isolated worktree. The bounded result is `{ branch, head }`: `branch` is
+null for detached HEAD and `head` is null for an unborn branch. Reads have a
+five-second deadline and never mutate, fetch, or return commit history.
+
+`review.sessionFiles({ sessionId })` returns `{ total, files }` for the context card: the latest recorded round per execution-root/file identity, up to 64 rows with counts and a snapshot navigation anchor. It uses Review's canonical turn ownership and deduplication, never a mutable Git diff, and transports no hunks or tool output.
+
 Host-internal session collaboration methods are additive to protocol v11 and
 are called by Electron main only after the reviewed plugin gateway has checked
 the plugin permission and active Agent tool invocation. They are not renderer
@@ -539,15 +587,16 @@ or general MCP operations:
   existing Agent session. The host binds `sourceSessionId` and `sourceTurnId`
   to the current plugin tool invocation, enforces idempotency, a target inbox
   bound, the source permission ceiling, and a bounded autonomous hop count.
-- `session.collaboration.message` — read one durable delivery by message id for
-  Electron's dispatch and provenance paths.
+- `session.collaboration.message` — read one durable delivery by its own id;
+  a read does not claim the delivery.
 - `session.collaboration.status` / `session.collaboration.result` — return a
   bounded status/result projection without loading a complete worker
   transcript. `result` may select a delivery by `messageId` or `turnId`.
-- `session.collaboration.pending` — list queued completion callbacks for the
-  Electron drain; `fail` records a dispatch failure and creates the requested
-  failure callback once; `settle` derives the result from the persisted turn
-  and creates at most one completion callback.
+- `session.collaboration.pending` — return one queued representative per
+  completion batch. Use `dispatchId ?? id` for admission: the dispatch key
+  stays valid if the first receipt is cancelled. `fail` records a dispatch
+  failure; `settle` derives results from the persisted turn and creates at
+  most one receipt per original delivery, never a receipt for a completion.
 - `session.collaboration.cancel` — cancel queued deliveries or interrupt their
   exact currently-bound turns while retaining the target session and history.
 
@@ -805,6 +854,10 @@ against a live host, and replaying one after the final row would be wrong.
 ### Marketplace
 - `market.refresh` — fetch and cache the catalog from the configured URL
 - `market.search` / `market.getDetail`
+- `market.browse` — one page of the marketplace from the plugin center's
+  `/api/v1/catalog/search`, fetched off the state lock and cached for 60 s;
+  falls back to paging the local snapshot (`source: "local"`, with
+  `fallbackReason`) instead of failing
 - `market.install` — download, verify (`PLUGIN_INTEGRITY`,
   `PLUGIN_MARKET_*`), and install one catalog release
 - `market.checkUpdates` / `market.applyUpdates`
@@ -827,6 +880,10 @@ against a live host, and replaying one after the final row would be wrong.
   `complete` (default false). Model rows expose optional `discoveryState`
   (`published` / `unlisted`); omission is unknown. Only complete, nonempty
   snapshots reconcile missing discovered rows, without changing configuration.
+  An optional `endpoint` (`baseUrl`, `apiStyle`) guards the read or write
+  against the current saved provider under the Host lock. A mismatch returns
+  no cached models and performs no write. The optional `reportedContextWindow`
+  records capacity from the endpoint response independently of display metadata.
   See provider-config schema for the conservative refresh and consumer rules.
 - `providers.testConnection`
 
@@ -1208,7 +1265,8 @@ explicit permission mode and atomically commits the `plan_approvals` row to
 `status = approved`, assigns `execution_id`, sets `execution_state = queued`,
 sets `sessions.mode = agent`, and stores the selected
 `sessions.permission_mode`; that selection is not written into app settings
-as the next approval default. Ask remains the product default. The same Agent then receives a new provider
+as the next approval default. The renderer defaults approval to the owning
+Session's effective permission, with Ask as the final fallback. The same Agent then receives a new provider
 request with Agent tools.
 
 `reject` records `rejected` and leaves the session in its contract mode (Plan or
@@ -1293,9 +1351,10 @@ execution budgets still apply after approval.
 `permissions.pending` returns the open requests as Host state (D374/D375):
 `{ requests: PendingPermission[] }`, oldest first, optionally scoped by
 `sessionId`. Each entry carries the same fields as the `permissions.request`
-notification plus `createdAt`. Requests remain listed until settled. A client
-that attaches after the notification was emitted reads this list and answers through the unchanged
-`permissions.resolve`; the notification path itself does not change.
+notification plus `createdAt`. Both include an optional `turnId` copied from
+the originating `tools.execute` call. It is not inferred from the active turn;
+requests without an originating id omit it. Requests remain listed until
+settled through the unchanged `permissions.resolve`.
 
 ## 7. Error codes
 
@@ -1421,6 +1480,14 @@ ScheduledTaskUpdate and ScheduledTaskDelete tools. They run through
 the scheduled RPC domain handlers. List is low risk; mutations require normal
 approval in Ask/Accept Edits. Plan/Goal deny all four even under Auto.
 
+`AppSettings.scheduledTasksEnabled` is an optional boolean, enabled when absent.
+When false, `tools.list` omits all four tools and stale calls are rejected.
+The Host returns no ids from `scheduled.due` and rejects `scheduled.run`,
+create/update/delete with `INVALID_PARAMS` before admission or mutation.
+Read/import/finish-run operations remain available so saved data and in-flight
+completion are preserved. Re-enabling retains per-task enable states and the
+existing no-catch-up due-time policy; no schema or protocol version changes.
+
 The Host rechecks durable session mode and derives project scope from the
 calling session, never the foreground workspace or model-supplied paths.
 Create binds that scope; list filters it; update/delete require matching scope.
@@ -1516,6 +1583,116 @@ operation. Content belongs to the local profile and requires no active session.
 See [storage](04-data-storage.md) and
 [ADR](../../adr/global-floating-personal-todos.md).
 
+## Host file batch admission (version 1)
+
+The sidecar proxy explicitly allows tools.fileBatchCapabilities, tools.fileBatchRegister,
+tools.fileBatchSeal, tools.fileBatchAbandon and tools.fileBatchClose. No wildcard
+method authorization is added. Capabilities takes sessionId and returns
+{version:1,supported:boolean}; remote-workspace sessions return supported:false.
+Register takes sessionId, optional delegationId, batchId, ordinal, toolCallId,
+toolName and args, and returns {ticket}. Only builtin file tool names are
+accepted. Seal/Close take sessionId/batchId; Abandon takes sessionId/ticket.
+The latter methods return {ok:true}. Metadata is bounded (512 calls, 128 per
+batch, 32 MiB retained arguments), process-local and never grants permission.
+
+The additive tools.execute field fileBatchTicket binds the actual request to a
+sealed single-use registration. Session/delegation, call/name and args must
+match; replay, tampering and pre-seal execution fail. Existing callers without
+tickets still receive Host resource exclusion but cannot claim batch source
+order. Runtime only opens write parallelism after the capability handshake.
+Permissions, roots, leases and resource identities are recomputed by Host;
+clients never supply authoritative identities. A changed workspace binding
+reports TOOL_CONTEXT_CHANGED; an identity/address change fails before writing.
+Close/expiry cannot release a running disk task; no failed/uncertain write is
+automatically replayed. See the Host file admission ADR for lifecycle and limits.
+
+## Round review reader
+
+- `review.turns({sessionId, before?, limit?})` returns `turns` (newest user round
+  first, each with `id`, `userMessageId`, `createdAt`, `title`, `changeCount`,
+  `additions`, `deletions`) and
+  optional `nextBefore`. Only rounds with valid successful Write/Edit review
+  evidence are listed, including approved targets outside the workspace.
+  Source `details.root` is preserved; workspace-relative and non-workspace
+  absolute paths retain distinct identities. Limit is bounded to 100; title is a short excerpt.
+  Added/deleted totals sum deduplicated successful operation evidence, not a net
+  diff. Saved valid counters remain available even when binary/truncated previews
+  are unavailable. Unsafe totals yield null for both counts; malformed evidence
+  remains filtered. Preview trimming does not discard known counts. Older
+  Hosts may omit these additive fields; consumers show unknown.
+- `review.changes({sessionId, turnId?, snapshotId?, offset?, limit?})` returns
+  `turnId`, `changes: [{message, root?}]`, and optional `nextOffset`. Without a
+  selector it resolves the latest modified user round; a snapshot selector locates
+  its owning round, or returns null when absent. Transport omits unrelated tool
+  arguments and result bodies. Oversized previews are explicitly truncated, never
+  silently dropped. Parent Task ancestry and durable message-turn ownership beat
+  arrival order. Duplicate snapshots are emitted once.
+- `review.context({sessionId, snapshotId, context})` accepts only 1, 3 or 5
+  and returns `hunks`, optionally `unavailable: legacy | binary | tooLarge`.
+  Content comes only from bounded immutable context hunks, not current workspace files.
+  Normal containment, session ownership and remote-workspace capability rules apply.
+
+These reads do not replace the chat transcript window or alter execution state.
+
+`review.fileTarget({sessionId, snapshotId})` authenticates a persisted native
+snapshot in the session transcript and returns its exact existing regular file
+path. Replaced symlinks and sensitive targets are rejected. It is used only by
+Main's explicit reviewed-file open/reveal action; it is not a directory grant.
+`review.rollbackFile({sessionId, snapshotId})` selects the complete same-file
+snapshot chain in the anchor's round, returning `{status, changes}`. All active
+links and the current file are checked before one restoration; conflicts leave
+both content and states untouched. Success persists each affected review state.
+The old `review.rollback` contract remains unchanged. Both rollback methods
+participate in Host file-resource exclusion and re-resolve the session root after
+admission. Both new operations reject remote workspaces. See [ADR 0341](../../adr/0341-explicit-reviewed-file-actions.md).
+
+
+### Session-scoped background job RPC
+
+Only these model proxy methods are allowlisted. The desktop's global
+backgroundTasks methods remain outside the model proxy.
+
+| Method | Parameters | Result |
+| --- | --- | --- |
+| backgroundJobs.capabilities | sessionId | {version: 1, supported: true} |
+| backgroundJobs.list | sessionId | {tasks: BackgroundJobSummary[]} |
+| backgroundJobs.wait | sessionId, id, timeoutMs? | BackgroundJobSnapshot |
+| backgroundJobs.stop | sessionId, id, timeoutMs? | BackgroundJobSnapshot |
+
+For a local parent Agent, the runtime can send `yieldAfterInitialWait: true`
+on a `tools.execute` Bash request when no later tool in the same batch is
+waiting behind it. If the process is still running at the 10s wait boundary,
+Host can return a `running` background-job snapshot without an `exitCode`.
+The snapshot also contains `backgroundTaskId` and `commandShellId`. The
+existing `backgroundJobs.*` methods observe and stop the same process. The
+original command timeout still applies, and a timeout after handoff appears
+as a failed job with the timeout diagnostic in its stderr tail.
+
+Each method requires an existing local Agent-mode session. Foreign and missing
+job IDs both return NOT_FOUND. Invalid parameters return INVALID_PARAMS; a
+contract-mode session returns PERMISSION_DENIED. Calls never rebind an existing
+job. Session identity comes from the runtime rather than model tool arguments.
+
+timeoutMs is an integer in 0–1000, default 0. Wait observes a per-job completion
+signal without holding AppState. Stop signals the existing supervisor before
+observing completion. The returned state is authoritative; stopRequested is
+only an acknowledgement, and a running job may need another wait. Snapshot
+metadata includes job {kind: bash, id}, command (a UTF-8 prefix of at most 1024 bytes),
+commandTruncated (whether that prefix omits bytes; older Hosts may omit the flag),
+elapsedMs, state, nullable exitCode and stopRequested. Wait/stop additionally
+return stdout and stderr (each at most 8192 UTF-8 bytes), and truncated for
+either Host retention loss or this observation's clipping.
+
+Terminal state and final drained output share one snapshot lock. Reads do not
+consume output. An observer holds a job handle until the bounded request ends,
+so pruning cannot split an admitted read. After waiting the session is checked
+again. An abandoned RPC never stops a process. Capability absence is an older
+Host limitation; other failures must not be silently converted into an empty
+list. This additive protocol preserves the existing desktop RPC shapes.
+
+The supervisor gives an observed exit precedence over a pending stop and preserves that exit outcome while draining the pipes. Elapsed time freezes when the final state and output are published.
+
+
 ## User-defined mode run RPC
 
 ADR `mode-definitions` adds the following Host methods. Parameters use camelCase.
@@ -1524,8 +1701,10 @@ ADR `mode-definitions` adds the following Host methods. Parameters use camelCase
 | --- | --- | --- |
 | `modes.get` | `sessionId` | `{ run }`, null when no open run exists |
 | `modes.start` | `sessionId, input, turnId` | `{ claimed, run, enteredStage, definition }` |
+| `modes.startGoal` | `sessionId, input, turnId, modeSnapshot` | claim result for an explicit builtin Goal, independent of the input mode; the Host validates the Goal snapshot and rejects a second open run |
+| `modes.resetGoalInput` | `sessionId` | `{ ok: true }`; compare-and-reset only a Goal input preference to Agent, preserving the run, permission/model fields and any newer non-Goal mode |
 | `modes.claimTurn` | `sessionId, runId, expectedRevision, turnId, origin` | claim result; origins: user, approval, host |
-| `modes.completeStage` | `sessionId, runId, turnId, summary, artifacts?, input?` | failed, run, awaiting_approval, advanced, goto, blocked or finished outcome; `MODE_INPUT_CHANGED` when `input` (the input the turn was claimed with) differs from the run's current input |
+| `modes.completeStage` | `sessionId, runId, turnId, summary, artifacts?, input?, report?` | failed, run, awaiting_approval, advanced, goto, blocked or finished outcome; `MODE_INPUT_CHANGED` when `input` (the input the turn was claimed with) differs from the run's current input |
 | `modes.gateResult` | `sessionId, runId, turnId, gateIndex, toolCallId` | next stage outcome |
 | `modes.settleTurn` | `sessionId, runId, turnId, tokens, outcome, error?` | `{ run, continue }` |
 | `modes.control` | `sessionId, runId, expectedRevision, action` | `{ run, continue }`; pause, resume, stop or remove. Stop and remove both end the run; Electron main interrupts the active turn only for stop |
@@ -1541,4 +1720,55 @@ uses the `pi-desktop/modes/*` IPC channels and never writes SQLite directly.
 `tools.execute` accepts `modeGate { runId, gateIndex }` only for the exact
 pending Bash gate command. The Host records the exit code; a model-supplied
 verdict cannot pass a command gate. Stage completion may write only declared
-artifacts within the workspace. Staged runs reject remote workspaces.
+artifacts within the workspace. Staged runs reject remote workspaces. A new builtin Goal takes a valid explicit
+`AppSettings.goalBudget`, falling back to its resolved mode definition when
+unset or invalid. This does not change an open run's persisted budget. All
+Host-originated staged claims, including Goal, cap Auto at Accept edits;
+that cap composes with, and cannot replace or widen, a narrower admitted
+per-turn ceiling.
+
+Of the mode RPCs, only `modes.completeStage` and `modes.gateResult` traverse the
+model-directed sidecar proxy. Start, settlement, controls and budget/input edits
+remain host/user operations. Both completion methods retain Host ownership and
+live-claim checks; a report never authorizes a paused or stopped claim.
+
+Optional `report` is `{ status: "completed" | "blocked", outcomes:
+[{ criterion, outcome: "met" | "unmet" | "unverified", evidence }],
+remainingWork: string[], blockerReason?: string }`. Unknown report/outcome fields
+are rejected. Outcomes number 1–64, with unique trimmed nonblank criteria (4 KiB
+each) and nonblank evidence (16 KiB each). Remaining work has at most 64 nonblank
+4 KiB items; a supplied blocker reason is nonblank and at most 16 KiB. Total
+serialized report size is at most 256 KiB. All sizes count UTF-8 bytes.
+`completed` requires all outcomes met, no remaining work and no blocker reason;
+the existing exit gates must still pass. `blocked` requires a blocker reason and
+unfinished/unverified work, persists `completionReport`, sets `waiting/blocked`
+and returns a blocked outcome without evaluating success gates. Settlement does
+not continue it. The report validates model evidence structure, not its truth.
+Legacy calls without a report and saved definition snapshots remain valid.
+A call with a report must include the claim's frozen `input`; a missing or
+changed input is rejected with `MODE_INPUT_CHANGED` before artifact writes.
+
+An unavailable completion RPC, broken transport or malformed Host outcome ends
+the run turn with `MODE_COMPLETE_STAGE_FAILED`, not a normal completed turn.
+There is no automatic transport retry; error settlement waits for user recovery.
+Argument/artifact validation and ordinary failed exit checks remain correctable.
+
+Run snapshots add `elapsedMs` (checkpointed active milliseconds) and optional
+`activeSinceMs` (epoch milliseconds of the Running interval). Absent legacy
+fields display zero, not `now - createdAt`. Other states and startup recovery
+have no active interval.
+
+Desktop prompt/queue requests accept optional boolean `startGoal`. Main validates
+explicit input; the existing durable queue retains that choice through dispatch
+and restoration. A replacement is accepted before stopping the old Goal; mode
+settlement completes before queue release. This field never authorizes Host
+continuation. Only the in-process trusted origin and Host claim can do so.
+
+`session.get` adds display-only message `turnId` from the authoritative message
+index, including bounded windows. Root turns remain separate without synthetic
+user messages; this metadata is not an execution credential.
+
+
+### Background continuation control plane
+
+Main-only methods: `backgroundContinuations.list {}` returns ready `{id, sessionId}` entries in job start order; `claim {sessionId,id,turnId}` atomically starts one intent and returns the original bounded BackgroundJobSnapshot; `consume {sessionId,id}` records terminal tool-result receipt; `cancel {id? ,sessionId?,turnId?}` withdraws matching pending entries (id or sessionId required); `fail {sessionId,id}` records failed dispatch. None is in the model-side proxy allowlist. Only Bash `notifyOnExit: true` creates an intent, with a live source turn, enabled setting and local parent Agent identity. `backgroundTasks.list` adds optional `continuation: pending|started|consumed|cancelled|failed`. Settings writes that disable continuation revoke pending entries atomically. No persisted database schema changes are needed.

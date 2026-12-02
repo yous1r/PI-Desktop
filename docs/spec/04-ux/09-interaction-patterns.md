@@ -135,8 +135,9 @@ recency only breaks ties between equally relevant matches.
   resets this handshake.
 - Frameless minimize, maximize/restore, and close controls remain outside the
   drag region. Maximize state is queried on mount and updated from native
-  window events, so the restore affordance never depends only on optimistic
-  renderer state.
+  maximize/unmaximize events. Fullscreen enter/exit also rechecks native
+  maximize state after the transition settles so the restore affordance
+  reflects the actual window state.
 - Windows/Linux explicit minimize actions use native minimize and keep the
   taskbar entry. On Windows, clicking the focused window's taskbar button also
   uses native minimize and keeps the taskbar entry; clicking it again
@@ -216,9 +217,12 @@ recency only breaks ties between equally relevant matches.
 ### 1.6 Sidebar project and conversation organization
 
 The sidebar is a path-keyed presentation of host-owned projects and sessions.
-The `Sessions` heading appears first and contains path-less conversations plus
-their create and sort controls. Its bounded list keeps standalone work visible
-without consuming the full sidebar. The following `Projects` section heading
+The `Recent` heading appears first and lists the newest conversations across
+the temporary scope and retained projects, plus the temporary-chat create and
+sort controls. Project conversations show both in Recent and in their project
+group, so parallel project work stays visible while groups are folded;
+path-less conversations show only in Recent. Its bounded list opens with seven
+rows and loads ten more per Load more click. The following `Projects` section heading
 exposes the project picker above retained project groups. Several project groups
 may be retained while exactly one workspace supplies the visible shell context.
 
@@ -297,13 +301,47 @@ may be retained while exactly one workspace supplies the visible shell context.
   a stable path order until they are moved.
 - Each project group shows the ten most-recent rows in the active sort order
   by default; the remaining sessions fold behind a **Load N more…** control.
-  The expanded list remains flat. When Session time is enabled, each project
+  Loading more does not otherwise reorder the list. When Session time is enabled, each project
   session row shows its title and localized last-reply age through seven
   calendar days, then a month/day date; hover or keyboard focus replaces the
   date with the session actions. Expanded state is per-group, for the current
   session only, and not persisted.
 - Presentation changes are saved best-effort. Storage failure must not block
   project activation, session selection, or agent execution.
+
+#### Collaboration-created sessions
+
+Recent and open project histories normally stay flat. A loaded plugin that opts in
+to the collaboration sidebar can group workers in its activation scope. The scope
+is checked against **each session's** project, not the selected workspace. A
+project-scoped plugin does not group temporary chats; a global plugin can. With
+no eligible rows the sidebar does not request the collaboration list.
+
+- Each list applies its normal filters, sort, pins and pagination **first**.
+  A worker nests once under its creator only when both are on that page, in the
+  same project (or both temporary), and the bounded host list confirms creation
+  in both directions. An unrelated session is never a child just because it
+  exchanged messages. The tree is one level deep. Missing or filtered parents,
+  unavailable references, rows outside the host's 100 sessions or eight child
+  references, remote and native sessions, and archived rows remain flat.
+- Recent and Project histories group independently. A worker can be nested in a
+  project yet remain an ordinary Recent row until its parent enters the Recent
+  page via **Load more**. Pinned sessions remain direct shortcuts; a pin never
+  takes another session into or out of its list, even with the Pins module hidden.
+- The creator's title opens its conversation. Its More button opens the normal
+  actions menu; a sibling chevron to its right folds or reveals workers without
+  navigating. The chevron's accessible name identifies the creator and worker
+  count. There is no separate group heading or count row. Groups start folded
+  except when the creator or a worker is selected.
+- Failed and permission-waiting workers have separate icon-and-count buttons
+  in the creator row, named by status and omitted when zero. One match opens
+  its conversation directly; multiple matches open a keyboard-accessible list
+  of just those workers. Escape dismisses the list and returns to its count.
+- Expanded workers have one indent marked by a decorative elbow, not repeated
+  creator text. They keep ordinary selection, status, hover cards and actions.
+  Folded workers are not tab stops, pointer targets or part of Shift ranges.
+- Disabling the last applicable plugin, losing its scope, or an unavailable list
+  restores ordinary flat rows without a chevron or elbow and preserves selection.
 
 #### Session isolation across tabs
 
@@ -359,10 +397,15 @@ may be retained while exactly one workspace supplies the visible shell context.
   falls back to latest, and read failures use the existing error notification.
 - New Task is not a cold switch. Creating a session reveals the empty home on
   the first frame (the previous conversation and retained panes clear before
-  `session.create`). Reusing the group's latest empty session commits that empty
-  transcript on the same frame rather than waiting for `session.get`. The
+  `session.create`). Reusing the target group's latest empty session commits
+  that empty transcript on the same frame rather than waiting for
+  `session.get`. The
   durable row is inserted from the `session.create` summary; send and paste wait
   for that in-flight create instead of opening a second slot (ADR 0154).
+  Concurrent first-input materializations share the same project-scoped
+  creation result, including cancellation and failure. A first send does not
+  supersede an in-flight New Task's navigation intent or adopt an unrelated
+  session selected while waiting. A failed create releases the slot for retry.
 - A first-opened session settles at its newest turn. A revisited pane returns to
   the offset the user left, and a pane still pinned re-anchors to the bottom;
   activation no longer resets manual-scroll state for a revisit (ADR 0137).
@@ -377,6 +420,8 @@ may be retained while exactly one workspace supplies the visible shell context.
   the visible workspace. Project-scoped new-session actions pass their target
   path to that same store transaction; sidebar and project-index handlers do
   not perform a second project navigation before session creation or selection.
+  Global New Task actions pass no path, so they clear the visible workspace and
+  resolve only the temporary group.
 - Run state, permission grants, and streamed events are keyed by session id.
   A project/tab switch does not abort a background turn or copy its events into
   the visible transcript. Background message and tool events update that
@@ -542,6 +587,13 @@ may be retained while exactly one workspace supplies the visible shell context.
 
 ### 1.8 Work panel entry and resources (D128, D142, D154, D173, D179, D207, D221)
 
+- Opening the bundled File Manager opts the project into a default tab for this
+  renderer lifetime. Each existing or new local project session receives one plain
+  entry, without opening its dock, replacing a selection, or copying a file location.
+  Closing that entry (including bulk close) opts out only that session until it
+  reopens the view itself. Closing the last tab does not reset the project default.
+  Temporary sessions, remote sessions, and other projects do not inherit the tab.
+
 - The shell starts without a visible work panel. The viewport-fixed toggle and
   `Cmd/Ctrl + J` both toggle the active session's panel: they reveal the
   retained context without creating a resource tab, and collapse the visible
@@ -551,9 +603,12 @@ may be retained while exactly one workspace supplies the visible shell context.
   body offers Browser or an in-scope plugin view.
 - An artifact trigger atomically creates or reuses its resource, activates it,
   and opens the panel. Background artifacts never open the visible panel.
-- File resources use normalized paths as identity. Browser and plugin views
-  are singletons; repeated triggers preserve resource order and activate the
-  existing resource.
+- File resources use normalized paths as identity. Plugin views are
+  singletons; repeated triggers preserve resource order and activate the
+  existing resource. Browser is the exception: each page has its own tab, so
+  a clicked link opens another Browser tab and selecting Browser in the
+  launcher while one is open adds a blank Browser tab instead of activating
+  the existing page.
 - Once open, the panel header is a `tablist` that scrolls horizontally while a
   tight `+` trigger stays fixed beside it. Each tab owns its active state and
   close button; the active tab is scrolled into view. Clicking `+` creates a
@@ -649,6 +704,9 @@ may be retained while exactly one workspace supplies the visible shell context.
   Info continues to show the available version and the Releases action.
 - `downloaded` remains actionable until Restart to update or normal app quit;
   later scheduled/manual checks do not replace it with `checking`.
+- On Windows, Restart to update reuses the registered NSIS install scope when
+  exactly one exists. An all-users update requests elevation when needed.
+  The installer asks for the scope when it finds no registered install or finds both.
 - A compact update notice appears in the main pane's top-right safe area for
   the one-time manual reminder, in-app `downloading`, or `downloaded`. It stays
   clear of the bottom composer at every supported window size and draft height.
@@ -723,6 +781,47 @@ may be retained while exactly one workspace supplies the visible shell context.
   writes naming an unknown action are rejected by both the renderer and
   Electron Main.
 
+### 1.12 User-supplied startup animation (D679, ADR 0338)
+
+- A video in `<dataDir>/startup/` becomes the boot surface for that launch,
+  replacing the brand splash. An installation without that directory is
+  unchanged: same splash, same 420ms dwell, same 280ms fade.
+- The sequence is **play → black → reveal**. The video plays over opaque black
+  (`#000`, `object-fit: cover`, muted, no controls, not focusable); when it
+  ends, the same black layer stays as an opaque mask; once the shell has its
+  initial state, that mask fades out over 1000ms
+  (`--motion-startup-reveal`). The reveal waits for both the video and the
+  shell, so it never lands on a half-built window.
+- The mask stops taking input the moment the fade starts, so the shell, its
+  chrome, and the renderer-drawn window controls are operable for the whole
+  second rather than after it.
+- A boot that outlasts the video shows the splash's indeterminate bar after 3s
+  of black, so an opaque mask is not mistaken for a hang.
+- Either `loadeddata` or `playing` acknowledges a decoded first frame; a
+  playing video must not hit the missing-first-frame timeout when `loadeddata`
+  was missed. The first-frame timeout also checks the actual video ref for
+  HAVE_CURRENT_DATA in case both initial events raced their handlers. The total
+  playback bound remains active.
+- Four bounds end the animation, and each runs the same reveal: no first frame
+  within 2s, 15s of total playback, a `<video>` `error`, or `Escape`. The
+  startup watchdog's bounds are unchanged and outrank it — at 30s the boot
+  surface gains logs and diagnostics, and at 180s the recovery surface replaces
+  the animation, so a stalled launch is never left behind the mask.
+- Exactly one boot surface is mounted, ranked recovery > animation > brand
+  splash.
+- The animation plays once per launch, for the first window of the process:
+  reopening from the tray or the Dock replays nothing, and a renderer reload
+  does not replay it.
+- Settings → General → Appearance carries the switch (absent means on, so
+  dropping a file in is enough), a `skipWhenReady` sub-switch gated by it
+  (absent plays the video out), a status line naming the file the next launch
+  would play — or saying none was found — and an action that opens the folder,
+  creating it if needed. Both preferences are read before the window is
+  created, so a change applies on the next launch.
+- Discovery is deterministic: `webm` > `mp4` > `m4v` > `mov`, file name as the
+  tie-break, with dot-prefixed entries, non-files, empty files, files over
+  64 MB, and anything that resolves outside the directory excluded.
+
 ## 2. Streaming message behavior
 
 ### 2.1 Token rendering
@@ -778,15 +877,42 @@ may be retained while exactly one workspace supplies the visible shell context.
 - The first upward manual scroll movement pauses auto-scroll immediately and
   cancels any pending follow frame; small trackpad deltas must not snap back to
   the bottom
+- Scroll input owned by the transcript cancels an in-flight browser smooth
+  navigation or native return-to-latest animation at its current offset. A
+  previous minimap or return-to-latest move must not resume after the reader
+  takes over; horizontal, zero-delta, or `Ctrl`+wheel input, nested-scroll
+  input, editable fields, and ordinary row controls do not cancel it.
+  Space on a button activates that button, and selection keys inside a select
+  belong to the select. The same ownership and cancellation rules apply to
+  delegated transcript scrollers. Releasing follow after a completed turn's
+  prompt navigation does not cancel that newly started navigation.
+  A manual disclosure or search/history navigation also cancels any active
+  return-to-latest or browser smooth navigation before taking ownership;
+  completion's state-only follow release is separate from these reader-driven moves.
 - Sending a new prompt, retrying, or regenerating always re-pins follow mode and jumps to the bottom before the turn continues, even if the user had scrolled up
 - "Scroll to bottom" floating button appears as soon as manual upward scrolling
   releases follow mode
-- Click "Scroll to bottom" button: resumes auto-scroll and snaps to bottom.
-  Record the pinned bookmark synchronously, before any smooth-scroll event:
-  immediately switching sessions or projects must preserve this follow intent
-  even if the original pane is hidden or unmounted before scrolling finishes.
-  Returning follows the latest output rather than restoring the old reading
-  offset. Manual upward reading without that click still retains its position.
+- Return-to-latest ("Scroll to bottom" button, context menu, radial menu) uses
+  browser `scrollTo({ behavior: "smooth" })`, matching conversation turn markers;
+  reduced motion uses `auto`. Duration and easing belong to the browser, not
+  a custom frame loop. Competing follow, layout, previous search alignment, and
+  turn-completion owners yield until `scrollend` or cancellation. Record the pinned bookmark
+  synchronously and prepare any active historical `transcriptViews` slice by
+  replacing its identity with `loading: null` while keeping visible messages
+  mounted; only that exact prepared view's arrival closure exits historical
+  ownership. Tail-connected older pages and their cursor remain available for
+  later upward reading, without entering model input; live output remains
+  authoritative. Pane hide or unmount commits the accepted latest intent once
+  without continuing an invisible animation. Explicit disjoint search or history
+  views animate across currently mounted rows and join the canonical live tail
+  on arrival without fetching or animating unloaded intermediate ranges.
+  Returning to a switched session follows the latest output rather than
+  restoring the old reading offset; manual upward reading without return-to-latest
+  retains its position, and reader interruption cancels the animation in place
+  without committing arrival.
+  Native travel is not interrupted by per-frame position corrections. At
+  `scrollend`, recheck the current bottom; a late card or layout change extends
+  native travel before arrival rather than causing an instantaneous final jump.
 - Stream completion (D676): if the user was following a turn that completes,
   its prompt scrolls to 16px below the titlebar band at the top of the
   viewport so the answer reads from its start, follow mode is released, and
@@ -815,12 +941,15 @@ may be retained while exactly one workspace supplies the visible shell context.
   transitions to preserve.
 - A restored reading range that has reached the canonical live tail presents
   the session's running phase, elapsed time, and interaction waits normally.
-  Keeping its reading bookmark does not mean the turn has finished. Rejoining
-  live output preserves the viewport rather than acting like a new turn.
-  Explicit search, unread later pages, and disjoint snapshots remain historical.
-  Reading ranges require a non-empty canonical message identity, compared by
-  message id across history object copies. The ordinary canonical surface still
-  shows the first-event wait before its first message arrives.
+  Runtime `isRunning` state remains real rather than being faked stopped by a
+  historical reading view; keeping a reading bookmark does not mean the turn has
+  finished, and `turnStarted` re-pin skips an active historical reading window
+  so rejoining live output or browsing history preserves the viewport rather
+  than acting like a new turn. Explicit search, unread later pages, and disjoint
+  snapshots remain historical. Reading ranges require a non-empty canonical
+  message identity, compared by message id across history object copies. The
+  ordinary canonical surface still shows the first-event wait before its first
+  message arrives.
 
 ### 2.5 Turn outcome closure
 
@@ -894,9 +1023,9 @@ may be retained while exactly one workspace supplies the visible shell context.
   with Saving tooltips and a Saving label on Send now; edit/remove leave both
   the queue and composer draft unchanged.
 - Send now promotes its row in click order and asks the Host to deliver it as
-  steering input into the active turn. It does not request a stop. An active
-  `TaskWait` returns early so the parent handles the new input while its
-  delegates keep working. Other started tools retain their normal boundaries.
+  steering input into the active turn. Local foreground shell and read calls
+  receive cancellation; an active `TaskWait` returns without stopping delegates.
+  The turn waits for tool settlement before delivering the input.
   An idle Send now dispatches immediately. Refused input or an input admitted
   under a different permission mode stays queued for the next turn. Promoted
   rows retain Remove until delivery and show Waiting to send. Removal
@@ -928,8 +1057,10 @@ may be retained while exactly one workspace supplies the visible shell context.
 - `Shift+Enter` and `Alt+Shift+Enter` insert a newline. An Enter confirming an
   IME candidate (`isComposing` or key code 229) never sends or steers.
 - Steering appears as a user message in the current transcript, clears the
-  draft immediately, and reaches the next model request after the current
-  response/tool batch. It creates no FIFO row and does not interrupt tools.
+  draft immediately, and reaches the next model request after current operations
+  settle. It creates no FIFO row. Local foreground shell and read calls receive
+  cancellation; background commands and delegates continue. Other operations
+  settle normally. Show a waiting status while a tool remains active.
 - Submission captures the session and current turn identity. If that target
   ends, rejects input, or is awaiting approval, the draft is restored in its
   own session and a concise error is shown. New text typed after submission
@@ -970,8 +1101,14 @@ may be retained while exactly one workspace supplies the visible shell context.
   only future model context and survives session switching/restart.
 - Each compaction adds one divider row to the transcript, immediately after the
   last message it covers, reading how many times the session has compacted and
-  the summary's estimated token cost (or that no summary was generated). The row
-  has no actions and is not selectable.
+  the summary's estimated token cost (or its no-summary/fallback status). When
+  summary text is available, **View summary** opens it in place; the same
+  button collapses it. Tab reaches the button, Enter/Space activates it, and
+  Escape within the disclosure closes it and returns focus to the button.
+  A live mark gains the control when the normal session detail supplies its
+  text; disclosure does not request a new read. Each checkpoint expands
+  independently for the current visit. Switching or reopening the session
+  resets all of its disclosures; nothing is persisted.
 - The context usage inspector keeps one muted line for the newest checkpoint,
   shown while its panel is open — the count and summary cost sit below the
   compact model/tool usage summaries without adding explanatory copy.
@@ -1030,14 +1167,17 @@ may be retained while exactly one workspace supplies the visible shell context.
   nested group header shares its left edge; the group body then indents child
   rows by 12px with the hover/focus collapse rail in that gutter, while a run
   row lifted out of a group keeps the turn's left edge.
-- No item payload opens itself, except the display mode's Thinking default: a
-  tool, hosted-search or plan call stays a header row until the user opens it,
-  including the literal final item of the last activity group. With `Show thinking`
-  on, Thinking rows default expanded in every display mode and collapse only on
-  user action. A collapsed row shows only the Thinking indicator, with no excerpt.
+- No item payload opens itself except reasoning: a tool, hosted-search or plan
+  call stays a header row until the user opens it, including the literal final
+  item of the last activity group. With `Show thinking` on, only the reasoning a
+  live turn is still streaming starts expanded; completed rows start folded and
+  open on user action, or stay open when `Auto-fold finished thinking` is off. A
+  folded row shows only the Thinking indicator, with no excerpt.
   With `Show thinking` off, no completed reasoning row renders; only a live
   whole-run TextShimmer `Thinking` indicator remains while reasoning streams.
   Stored reasoning is retained and reappears when the preference is turned back on.
+  A group and its reasoning answer to their own switches: neither inherits the
+  other's state, so folding a group hides the expanded reasoning inside it.
 - Activating a group or item header toggles only that level. Closing a parent
   preserves child state, reopening restores it, and sibling groups remain
   independent. Opening a parent is never an expand-all action.
@@ -1138,9 +1278,10 @@ another session never covers it or moves focus; returning to the originating
   `plans.pending` can rehydrate a still-pending row. The approval card does not
   expose a validity/deadline concept.
 Mode/provider/model/permission/shell configuration and new prompts remain
-disabled while an active `pending` approval or turn exists. During pending
-approval the existing draft remains in the textarea but is read-only; only
-Approve and Reject remain enabled on the approval surface. Reject, expiry, or
+disabled while an active `pending` approval or turn exists. During local Plan
+approval, the composer accepts revision instructions. Sending them rejects the
+current proposal before starting another planning turn in that session.
+Approve and Reject remain available on the approval card. Reject, expiry, or
 interruption re-enables them; terminal proposal snapshots do not keep the gate
 closed. The renderer retains the latest checkpoint/execution status per session
 only for its current lifetime, so rejected, expired, interrupted, approved,
@@ -1280,6 +1421,13 @@ Running turns and pending approvals continue to gate the controls.
 - Editable controls (`input`, `textarea`, `select`, and
   `[contenteditable]`) preserve normal text editing and `Cmd/Ctrl+A/C/V`
   behavior.
+- Editable text controls in the main window expose a native context menu:
+  Undo, Redo, Cut, Copy, Paste, and Select All. Availability follows Electron's
+  edit flags; native role labels use Electron/OS localization. The menu targets
+  the originating window and frame and retains the current text selection.
+- Menu Paste uses the existing paste event path, including composer text and
+  image/file attachments. Read-only controls and renderer-owned context menus
+  retain their existing behavior.
 - Transcript prose, rendered Markdown, code blocks, and tool input/output
   remain text-selectable for inspection and copying.
 - Interactive controls nested inside selectable content remain
@@ -1358,8 +1506,11 @@ Sidebar drag/drop is implemented:
 - The dragged row paints at opacity 0.5 and the eligible project group
   highlights with an accent outline. A session's own project group is not a
   drop target, so a same-project drag never issues a request.
-- Project reassignment is available through the drag/drop interaction only;
-  the session context menu does not contain a project list.
+- Project reassignment is also available from the conversation topbar's
+  project crumb, which can move an idle conversation into another open
+  project or out of any project (`session.moveProject` with `projectPath:
+  null`); the sidebar session context menu does not contain a project list.
+  When the moved conversation is active, the visible workspace follows it.
 - Dropping a folder on the projects list adds it as a project, or switches to
   it when it is already known; duplicate paths resolve to one project row. A
   drop that carries no folder reports why nothing happened.
@@ -1500,9 +1651,11 @@ Project drag/drop follows these patterns:
   path on every surface that names it. Unpositioned `.html` and `.htm`
   references also offer an **Open with** submenu containing File Manager,
   built-in browser, and default browser. Each choice completes the reference
-  first and opens that exact resolved file. Other file types keep the copy
-  actions only; the transcript menu has no **Show in folder** action. A file
-  outside the project has no relative path to copy and reports that fact.
+  first and opens that exact resolved file. In a session that may use local
+  files, every reference also offers **Show in folder**, which completes the
+  reference the same way and reveals that resolved file in the system file
+  manager; a remote workspace keeps the copy actions only. A file outside the
+  project has no relative path to copy and reports that fact.
 - In the host `file:` tab, a conversation MP4 that cannot be previewed because
   it is binary or exceeds the text preview limit offers **Open with default
   application**. This applies to named `.mp4` files and extensionless
@@ -1536,6 +1689,10 @@ Project drag/drop follows these patterns:
   that is not part of a composition also ends the composition, so an IME that
   drops `compositionend` (a Windows Chinese IME deleting its composing text)
   cannot leave the menu frozen until the composer unmounts (#929).
+- Composing input updates the draft without rewriting the leading `、` or
+  repainting its native text nodes. On `compositionend`, read the final editor
+  text and apply the slash alias once if composition began in an empty draft.
+  This prevents the IME's commit from appending `、` after an already painted `/`.
 - Enter that confirms an IME candidate never sends and never accepts a menu
   item; ↑/↓ during candidate navigation belong to the IME.
 
@@ -1552,6 +1709,57 @@ Project drag/drop follows these patterns:
 ### 9.1 Transcript scrolling
 
 - Default: auto-scroll to bottom on new content during stream while pinned
+- Loading earlier messages uses two-stage single-flight escalation — mounting
+  cached withheld rows before requesting a Host page — anchored to the actual
+  visible message node and its viewport offset rather than total scroll-height
+  growth or an enclosing answer/minimap group whose first id can change when
+  earlier fragments prepend. Existing message, page, mounted-window, snapshot,
+  and retained session-pane data caches remain unchanged, with no idle TTL or
+  session-data reclamation.
+- Assistant prose may release its Markdown renderer outside a five-screen
+  retention buffer and restore it inside a three-screen entry buffer, keeping
+  measured-height message/prose shells. Measurements must match the current
+  width; unknown geometry is rendered, not estimated. Streaming, focus,
+  selection, and search targets protect mounted content. Fenced blocks and
+  tables also stay mounted because they can own diagram/plugin state or a
+  portalled table preview. Collapsed disclosure scopes still release their prose
+  without losing explicit disclosure choices.
+  This bounds expensive offscreen prose, not retained data, row shells, or the
+  size of a single intersecting answer; it never initiates a history request.
+- A real upward scroll gesture starts ahead-loading within a base lead of
+  `min(2400px, max(120px, 3 * clientHeight))`. Upward speed times measured read
+  latency plus `150ms` can increase the lead, capped at
+  `max(base, min(12000px, 12 * clientHeight))`. Cached history mounts before Host
+  IO; requests stay single-flight. The actual-message anchor tracks user
+  displacement and corrects prepend/layout changes before paint. Request
+  settlement does not release the reading anchor: ordinary reading retains its
+  actual message and, where available, visible prose block until follow or
+  explicit navigation takes over. Row-level resize observation catches changes
+  whose total heights cancel. Corrections run in the current layout/resize
+  delivery, not in a later painted frame, and unchanged/subpixel alignment does
+  not write `scrollTop` and interrupt native smooth scrolling.
+- Reading displacement excludes the browser's mandatory boundary clamp after
+  content/viewport shrinkage; that clamp must not shift the intended text offset
+  a second time. Native input in the same layout delivery still advances the
+  reading target. An unreachable target degrades to the legal scroll boundary.
+  Where parser-owned source positions exist, the anchor identifies the message,
+  source block, exact rendered text version, and visible character rather than
+  treating a DOM node as identity. Reconstructed unchanged content is re-resolved,
+  including line wrapping within a long paragraph. Changed/missing content falls
+  back to the message anchor without inventing an equivalent sentence. Boundary
+  fallback rebases the held target so repeated restores do not repeat writes.
+- All paging paths leave `overflow-y` and input untouched, including the
+  `<= 120px` hard edge, explicit earlier-history actions, and the underfilled
+  top-boundary observer. Wheel/trackpad, touch and keyboard input continue
+  through IO and the three stable layout frames used for settlement. Nested
+  scroll owners, editable fields, and title activation retain their own input.
+  The loading label keeps identical layout space when hidden; there is no
+  early-threshold observer or eager page draining at rest.
+- Search/minimap navigation, return-to-latest, manual disclosure, a new turn
+  outside a historical reading window, pane hide, and unmount retire the hold;
+  a late page cannot reclaim that navigation. A failed or empty page ends the
+  transaction and waits for a new scroll gesture or explicit earlier-history
+  action before retrying. Requests remain single-flight after their hold ends.
 - The first upward scroll **gesture** (wheel / trackpad / touch / scrollbar /
   keyboard) pauses auto-scroll and shows the "↓ Scroll to bottom" button;
   queued stream or resize follow work must not reverse that movement
@@ -1579,6 +1787,9 @@ Project drag/drop follows these patterns:
   final anchor. Leaving follow for any disclosure is not a re-pin: the transcript
   stays where the reader put it, with jump-to-latest visible, until real scroll
   input, that control, a new turn or navigation releases the hold (D430).
+- Checkpoint summaries are an exception to leaving follow mode: toggling a
+  summary keeps a pinned view at the bottom and does not pull a detached reader
+  to the latest message. Long text scrolls inside the summary panel.
 - Scroll input is attributed to the scroller that can consume it. A press on a
   row, a control or an editable field is an ordinary click rather than the start
   of a scroll; a keystroke inside a text field belongs to that field; and input a
@@ -1587,7 +1798,12 @@ Project drag/drop follows these patterns:
 - User send / retry / regenerate: re-pins, hides the jump control, and positions the latest content in the layout phase so the new turn is visible without a top-of-history flash; subsequent persisted and streamed rows continue to follow the bottom
 - Scroll-to-bottom button: position fixed at bottom-right of transcript area, offset 12px
 - Button appears as soon as upward scrolling releases follow mode
-- Click button: scrolls to bottom, resumes auto-scroll
+- Click button: retires the prior scroll gesture and history hold, prepares any
+  historical view without removing visible messages until arrival (or commits on
+  hide/unmount), and starts browser-native smooth scrolling like a turn marker
+  (`auto` under reduced motion) while suppressing competing scroll owners until
+  native completion. Queued scroll events or a pending page cannot reopen historical
+  reading or start another page read during that trip.
 - Button disappears when at bottom
 - A delegation tab uses the same single-body scroll owner as the work panel.
   It renders the delegate's conversation — each `Task` call's prompt as a user
@@ -1717,11 +1933,12 @@ Project drag/drop follows these patterns:
 
 ### 9.2 Sidebar scrolling
 
-- The standalone Sessions body is capped at five compact rows and scrolls
-  internally when additional sessions exist.
-- Retained project groups occupy the remaining sidebar height and scroll in a
-  separate region. Both regions stay independent from the footer and primary
-  navigation.
+- When Projects is shown, Recent sessions is capped at ten compact rows.
+  Recent and Pinned sessions scroll internally as the sidebar gets shorter,
+  keeping room for a project header and conversation row.
+- Retained project groups scroll in their own region. If the minimum heights
+  overflow the window, the sidebar body scrolls to expose Projects and the
+  Settings footer. Loaded conversations stay loaded when space returns.
 - No horizontal scroll in sidebar
 - Scroll indicators use the platform's subtle overlay treatment without
   changing either region's width. The 6px thumb is transparent at rest and
@@ -1765,6 +1982,7 @@ This does not prevent state changes — it makes them instant.
 | Tool card expand/collapse | 200ms transition | instant toggle |
 | Hover state transition | 150ms background change | instant color change |
 | Startup splash | Brand splash + progress, min dwell then fade out | Instant static splash, no bar motion, instant reveal |
+| Startup animation (D679) | User's video, then a black mask, then a 1000ms reveal | Not played at all; the brand splash's reduced-motion path is used |
 | Dialog / search enter | overlay-in + surface-in via motion tokens | Near-zero duration enter |
 | Scroll-to-bottom button fade-in | 150ms opacity | instant appear |
 | Toast slide-in | 200ms slide | instant appear |
@@ -1775,8 +1993,9 @@ This does not prevent state changes — it makes them instant.
 
 - Session activation uses an immediate layout-phase bottom position so the
   first visible frame is already stable at the latest record.
-- Jump-to-latest and minimap navigation use smooth scrolling only when the OS
-  has not requested reduced motion.
+- Return-to-latest and minimap navigation both use browser-native smooth
+  scrolling with browser-owned timing. Under `prefers-reduced-motion: reduce`,
+  both use immediate `auto` positioning.
 - Turn-start following uses an immediate layout-phase update and then a
   frame-coalesced instant follow; it does not start overlapping smooth-scroll
   animations for token groups.
@@ -1848,3 +2067,44 @@ This does not prevent state changes — it makes them instant.
     the expanded sidebar yields at the threshold and returns when the panel
     closes, and divider cancellation restores the prior panel width
     (ADR 0033 / ADR 0151 / ADR 0238)
+
+
+## Native main-window gestures
+
+- Titlebar double-click and left/right edge tiling remain OS-owned. macOS
+  honors the user's titlebar double-click preference; edge tiling requires
+  macOS 15 or later and enabled system tiling. Linux behavior depends on its
+  compositor/window manager. The renderer must not duplicate native double-click.
+- On transparent Windows 10 main windows, Main observes `SC_MAXIMIZE` and
+  defers the public maximize API until Electron has consumed the otherwise
+  blocked native command. Caption double-click, keyboard and top-edge maximize
+  share this repair. Restore/minimize, opaque Windows 11 windows and fullscreen
+  are untouched; pending work is cancelled when the window closes.
+- The native main-window minimum width is capped to half the current display's
+  work area, with 16 DIP reserved for macOS tile margins. The nominal 800 DIP
+  chat-width contract is unchanged; this exception only relaxes the native
+  window constraint so small/scaled displays can accept side-by-side tiles.
+  The minimum height remains 560 DIP, capped to the work-area height.
+- On Windows a maximized main window rejects manual edge resizing and retains
+  native drag-to-restore. AppKit owns edge resizing and Zoom/Restore on macOS.
+  Both use the same cancellable resize event, so cancelling it would also block
+  restoration of the window's original frame. A zoomed, non-fullscreen macOS
+  window keeps its native caption regions for dragging within and between
+  displays. Titlebar buttons remain clickable and caption double-click follows
+  the system preference. Native zoom/green controls, fullscreen, and programmatic bounds
+  remain enabled. Linux retains compositor-owned maximized geometry and
+  drag-to-restore.
+- A settled cross-display move refreshes the native minimum without enlarging a
+  window already placed in a narrower tile. Normal bounds persistence and the
+  internal work-panel/chat-width IPC contracts are unchanged.
+
+## Background task details
+
+The task header keeps the command on a single line with an ellipsis when it
+overflows. Expanding the row shows the full, selectable command above the
+output, preserving whitespace and wrapping long lines within the dock. The
+command is visible as soon as the row expands, even when output is empty.
+
+## Background completion continuation
+
+Agent behavior → Execution offers a default-off “Continue after background jobs” switch. Enabling it permits the assistant to arrange follow-up using the current permission mode, without separate per-job approval. The task dock labels running intents “Continue when finished” and finished intents “Waiting to resume”. Pending rows survive reload and expose “Cancel continuation”; they cannot be dismissed while still pending. Cancellation withdraws only continuation, leaving the process and log accessible. Other states distinguish started, received, cancelled and failed. Completion never switches the active conversation or steals focus.

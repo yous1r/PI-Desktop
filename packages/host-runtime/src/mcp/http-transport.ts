@@ -207,7 +207,7 @@ export function createHttpTransport(
             } catch {
               // The status is sufficient for the structured MCP error.
             }
-            throw mcpError("HTTP_ERROR", `mcp server returned ${response.status}`);
+            throw Object.assign(mcpError("HTTP_ERROR", `mcp server returned ${response.status}`), { status: response.status });
           }
           const nextSession = response.headers.get("mcp-session-id");
           if (nextSession && new URL(url).origin === initialOrigin) sessionId = nextSession;

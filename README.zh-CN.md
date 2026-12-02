@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/image/readme/logo.png" alt="PI-Desktop" width="108" />
+<img src="docs/public/readme/logo.png" alt="PI-Desktop" width="108" />
 
 # PI-Desktop
 
@@ -12,8 +12,8 @@
 
 <br />
 
-[![Release](https://img.shields.io/github/v/release/vastsa/PI-Desktop?label=release)](https://github.com/vastsa/PI-Desktop/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/vastsa/PI-Desktop/total?label=downloads)](https://github.com/vastsa/PI-Desktop/releases)
+[![Release](https://img.shields.io/github/v/release/yous1r/PI-Desktop?label=release)](https://github.com/yous1r/PI-Desktop/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/yous1r/PI-Desktop/total?label=downloads)](https://github.com/yous1r/PI-Desktop/releases)
 [![Stars](https://img.shields.io/github/stars/vastsa/PI-Desktop?style=flat\&label=stars)](https://github.com/vastsa/PI-Desktop/stargazers)
 [![CI](https://github.com/vastsa/PI-Desktop/actions/workflows/ci.yml/badge.svg)](https://github.com/vastsa/PI-Desktop/actions/workflows/ci.yml)
 [![License](https://img.shields.io/github/license/vastsa/PI-Desktop)](LICENSE)
@@ -22,7 +22,7 @@
 
 <br />
 
-**[立即下载](https://github.com/vastsa/PI-Desktop/releases/latest)** ·
+**[立即下载](https://github.com/yous1r/PI-Desktop/releases/latest)** ·
 [使用文档](https://pi-docs.aiuo.net/) ·
 [插件开发](docs/plugin-development.md) ·
 [界面预览](docs/guide/screenshots.md) ·
@@ -30,7 +30,7 @@
 
 <br />
 
-<img src="docs/image/readme/home.webp" alt="PI-Desktop" width="94%" />
+<img src="docs/public/readme/home.webp" alt="PI-Desktop" width="94%" />
 
 <br />
 
@@ -102,10 +102,9 @@ Subagent 与 Worker Session 可以承担独立任务并行工作。
 
 </div>
 
-> [!NOTE]
-> **PI-Desktop 目前仍处于 Early Preview。** 已可用于真实开发工作流，部分 API、插件接口与桌面能力仍在持续演进。
+> **当前分叉稳定发布线：0.24.x。**
 
-> **当前发布线：0.22.x（Early Preview）。**
+本分叉集成上游 0.24.0 源码，包括阶段模式包与 Goal 控制、配对式局域网 WebUI、按轮审阅及扩展的插件启动器，并保留悬浮个人待办、本地与 SSH 工作区终端、按需准备 SSH Host、用户 MCP 私有 CA 支持。详见[分叉功能与升级说明](docs/zh-CN/guide/fork.md)。
 
 ---
 
@@ -329,7 +328,7 @@ Worker 是完整的 PI-Desktop Session：
 
 <td width="50%">
 
-<img src="docs/image/readme/session-orchestrator-overview.png" alt="Session Orchestrator" />
+<img src="docs/public/readme/session-orchestrator-overview.webp" alt="Session Orchestrator" />
 
 <p align="center"><sub>一个 Session 编排多个 Worker</sub></p>
 
@@ -337,7 +336,7 @@ Worker 是完整的 PI-Desktop Session：
 
 <td width="50%">
 
-<img src="docs/image/readme/session-orchestrator-worker.png" alt="Worker Session" />
+<img src="docs/public/readme/session-orchestrator-worker.webp" alt="Worker Session" />
 
 <p align="center"><sub>每个 Worker 都是完整、可查看的 Session</sub></p>
 
@@ -383,6 +382,24 @@ PI-Desktop 围绕：
 
 ---
 
+## 在手机上继续工作
+
+让 PI-Desktop 保持运行，就能在同一网络下的手机、平板或其他电脑浏览器上继续同一份工作。
+
+* 在 **设置 → 系统 → 局域网 WebUI** 中开启，默认关闭
+* 扫描二维码或输入一次性 6 位配对码完成配对
+* 浏览、搜索和整理 Project 与 Session
+* 新建 Session、发送带文件或图片的消息、排队发送、停止生成
+* 点击输入框旁的「添加附件」；每条最多 5 个文件，单个 10 MiB，合计 20 MiB
+* 为下一轮切换模型，回答 Agent 的普通提问
+* 随时移除已配对设备或关闭服务
+
+在桌面端 **设置 → 系统 → 局域网 WebUI → 设备** 中，为可信设备开启 **工具审批**。该浏览器就能对自己发起的任务中的 Bash、Write、Edit 请求选择 **仅本次允许** 或 **拒绝**。Plan / Goal 审批仍在桌面端处理，WebUI 不会切换桌面端当前打开的 Project 或 Session。
+
+> **仅限局域网。** 流量在本地网络以明文 HTTP 传输；PI-Desktop 不会自动打开路由器端口或建立隧道。
+
+---
+
 ## 看见 Agent 在做什么
 
 <table>
@@ -390,7 +407,7 @@ PI-Desktop 围绕：
 
 <td width="50%">
 
-<img src="docs/image/readme/chat_en.png" alt="PI-Desktop Session" />
+<img src="docs/public/readme/chat_en.webp" alt="PI-Desktop Session" />
 
 <p align="center"><sub>长期 Session，而不是一次性对话</sub></p>
 
@@ -398,7 +415,7 @@ PI-Desktop 围绕：
 
 <td width="50%">
 
-<img src="docs/image/readme/model_en.png" alt="PI-Desktop Model" />
+<img src="docs/public/readme/model_en.webp" alt="PI-Desktop Model" />
 
 <p align="center"><sub>在 Session 中直接切换模型与推理等级</sub></p>
 
@@ -410,7 +427,7 @@ PI-Desktop 围绕：
 
 <td width="50%">
 
-<img src="docs/image/readme/plugins_en.png" alt="PI-Desktop Plugins" />
+<img src="docs/public/readme/plugins_en.webp" alt="PI-Desktop Plugins" />
 
 <p align="center"><sub>插件市场：扩展 Agent，也扩展整个桌面</sub></p>
 
@@ -418,7 +435,7 @@ PI-Desktop 围绕：
 
 <td width="50%">
 
-<img src="docs/image/readme/addmodel_en.png" alt="PI-Desktop Providers" />
+<img src="docs/public/readme/addmodel_en.webp" alt="PI-Desktop Providers" />
 
 <p align="center"><sub>连接 Provider、Gateway 或本地模型</sub></p>
 
@@ -566,7 +583,7 @@ Agent / Plan / Goal
 
 <div align="center">
 
-### [下载 PI-Desktop →](https://github.com/vastsa/PI-Desktop/releases/latest)
+### [下载 PI-Desktop →](https://github.com/yous1r/PI-Desktop/releases/latest)
 
 **macOS · Windows · Linux**
 
@@ -581,7 +598,7 @@ Agent / Plan / Goal
 | Windows  | x64           | 安装程序 / `.zip`                       |
 | Linux    | x64 / ARM64   | `.AppImage` / `.deb` / `.rpm` / `.asar` |
 
-macOS Release 使用 Developer ID 签名并经过 Apple Notarization。
+上游官方 macOS 包经过签名和公证；本分叉的标签发布流程跳过 macOS 构建与发布。见[发布手册（英文）](docs/spec/06-delivery/06-release-runbook.md#43-github-tag-and-manual-workflow)。
 
 <details>
 <summary><strong>Linux Compatibility</strong></summary>
@@ -657,7 +674,7 @@ PI-Desktop 也可以作为开发者构建 Agent 产品的宿主平台。
 #### Start
 
 ```bash
-git clone https://github.com/vastsa/PI-Desktop.git
+git clone https://github.com/yous1r/PI-Desktop.git
 cd PI-Desktop
 
 pnpm install
@@ -748,7 +765,7 @@ PI-Desktop 使用 **GNU Lesser General Public License v3.0**。
 
 <div align="center">
 
-<img src="docs/image/readme/logo.png" alt="PI-Desktop" width="72" />
+<img src="docs/public/readme/logo.png" alt="PI-Desktop" width="72" />
 
 ## PI-Desktop
 
@@ -758,7 +775,7 @@ PI-Desktop 使用 **GNU Lesser General Public License v3.0**。
 
 <br />
 
-**[立即下载](https://github.com/vastsa/PI-Desktop/releases/latest)** ·
+**[立即下载](https://github.com/yous1r/PI-Desktop/releases/latest)** ·
 [Documentation](https://pi-docs.aiuo.net/) ·
 [Build a Plugin](docs/plugin-development.md)
 
