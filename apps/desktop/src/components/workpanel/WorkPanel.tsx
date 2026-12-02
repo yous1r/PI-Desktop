@@ -682,16 +682,15 @@ function LocalWorkPanel({
 
   const selectTool = useCallback(
     (item: WorkPanelTool, sourceTabId?: string) => {
-      const tab = item.tab ?? item.createTab?.();
+      const tab = item.tab ? launcherWorkPanelTab(tabs, item.tab) : item.createTab?.();
       if (!tab) return;
-      const resolvedTab = item.tab ? launcherWorkPanelTab(tabs, tab) : tab;
       if (sourceTabId) {
-        replaceWorkPanelTab(sourceTabId, resolvedTab);
+        replaceWorkPanelTab(sourceTabId, tab);
         return;
       }
-      const existing = tabs.find((candidate) => candidate.id === resolvedTab.id);
+      const existing = tabs.find((candidate) => candidate.id === tab.id);
       if (existing) activateTab(existing.id);
-      else openWorkPanelTab(resolvedTab);
+      else openWorkPanelTab(tab);
     },
     [activateTab, openWorkPanelTab, replaceWorkPanelTab, tabs],
   );
