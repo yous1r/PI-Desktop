@@ -2,7 +2,7 @@ use super::{create_migration_backup, Connection, Context, Path, Result};
 use rusqlite::Transaction;
 
 /// Staged mode storage (ADR mode-definitions). One batch so a fresh database
-/// and the v27/v28 -> v29 migration cannot drift in tables, checks or indexes.
+/// and the v28 -> v29 migration cannot drift in tables, checks or indexes.
 ///
 /// - `mode_snapshots` keeps every definition a session or run used, keyed by
 ///   the SHA-256 of its JSON. Rows are immutable: editing a mode never changes
@@ -85,9 +85,9 @@ fn migrate_v28_to_v29_tx(tx: &Transaction<'_>) -> Result<()> {
 }
 
 pub(super) fn migrate(conn: &Connection, path: &Path) -> Result<()> {
-    let from: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let from: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     anyhow::ensure!(
-        from == 27 || from == 28,
+        from == 28,
         "unsupported source schema for mode runs: {from}"
     );
     let backup = create_migration_backup(conn, path, from)?;
@@ -95,7 +95,7 @@ pub(super) fn migrate(conn: &Connection, path: &Path) -> Result<()> {
     migrate_v28_to_v29_tx(&tx)?;
     tx.commit().with_context(|| {
         format!(
-            "commit schema v{from} to v29 mode runs migration; backup {} remains",
+            "commit schema v28 to v29 mode runs migration; backup {} remains",
             backup.display()
         )
     })?;
@@ -162,7 +162,6 @@ mod tests {
 
         let db = Database::open(&path).unwrap();
         assert_eq!(version(db.conn()), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 29);
         assert!(has_column(db.conn(), "sessions", "mode_snapshot_hash"));
         for table in ["mode_snapshots", "mode_runs", "mode_gate_results"] {
             assert!(has_table(db.conn(), table), "{table}");
@@ -254,7 +253,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_27_upgrades_directly_with_its_own_backup() {
+    fn schema_27_chains_through_the_project_path_step_into_29() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pi.sqlite");
         v28_database(&path);
@@ -265,9 +264,10 @@ mod tests {
         let db = Database::open(&path).unwrap();
         assert_eq!(version(db.conn()), SCHEMA_VERSION);
         assert!(has_table(db.conn(), "mode_runs"));
-        let backup = Connection::open(migration_backup_path(&path, 27)).unwrap();
-        assert_eq!(version(&backup), 27);
-        assert!(!has_table(&backup, "mode_runs"));
+        for schema in [27, 28] {
+            let backup = Connection::open(migration_backup_path(&path, schema)).unwrap();
+            assert_eq!(version(&backup), schema);
+        }
     }
 
     #[test]

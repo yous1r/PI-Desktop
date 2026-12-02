@@ -1,5 +1,9 @@
 # 02. Agent Runtime
 
+Trusted-extension `setThinkingLevel` updates both the runtime's public value and
+the Pi Agent state used by subsequent provider requests. Capability clamping
+remains authoritative; a reported change must not leave request effort stale.
+
 Consumed steering closes any pre-steering streaming reservation and separates
 the next assistant reply, including during provider/overflow/silent/progress
 recovery. Recovery stays within the durable turn but never replaces a reply
@@ -78,6 +82,19 @@ runtime returns `{ requested: false }`; immediate `abort()` remains the
 separate cancellation path. `abort()` resolves only after the named active
 operation has completed its cancellation cleanup, so the same runtime can
 accept a follow-up prompt as soon as the abort request returns.
+Cancellation remains busy until both the parent operation and all running
+delegates have retired. Concurrent aborts join that same cleanup. A parent's
+terminal event cannot make a new prompt admissible while a child is still
+retiring. Graceful turn-boundary stop remains a separate operation.
+
+On a headless Host, prompt and approved-plan admission share a per-session
+operation queue with immediate abort and its durable settlement. An abort
+received during launch resolution, turn creation, transcript append, or sidecar
+history restoration waits for that admission before canceling its runtime.
+The abort intent for an already-active turn is recorded before waiting, so a
+racing terminal event cannot report completion instead. A delayed abort keeps
+its original turn identity and cannot cancel a later turn. Other sessions can
+continue admitting work independently.
 
 ### 4.0 Active-turn steering
 
@@ -128,6 +145,19 @@ title therefore win concurrent updates. Host-core owns the title source in
 schema v23; this state survives renderer restart and does not expose a general
 transcript-read API. The core runs no title completion of its own.
 
+### 4.2 Output-token truncation (#2277)
+
+A visible text answer ending with `stopReason: "length"` and no tool calls
+retains its original content and records `UiMessage.outputTruncated: true`.
+Host-core round-trips the optional flag through transcript record metadata;
+legacy messages without the flag remain unchanged. No database migration is needed.
+The transcript renders a localized output-token-limit warning below that answer,
+including after history restoration. This annotation is not a terminal error,
+does not enter model context, and does not automatically retry or continue the
+answer. Subsequent prompts remain available. Normal replies, aborts, context
+overflow recovery, empty-response recovery, and Pi's rejection/recovery of
+truncated tool calls retain their existing behavior.
+
 ## 5. Prompt flow
 
 1. load the durable session and reject a missing session
@@ -151,6 +181,18 @@ transcript-read API. The core runs no title completion of its own.
    conversation dropped before any read, and the runtime quotes it to the model
    as one `<session_reference name="…" session="…">` block ahead of the user's
    own words
+   A validated File Manager `lineRange` travels as file attachment metadata.
+   Inclusive line numbers are positive 32-bit signed integers and each range
+   spans at most 4,000 lines, matching the Host Read line budget. Unsupported
+   clipboard selections retain plain-text paste rather than changing the range.
+   Main and runtime reject malformed references or more than four references
+   with `INVALID_ARGUMENT` before any prefetch; neither silently drops a chip.
+   The runtime executes one workspace-only Read per distinct range through
+   the normal tool hooks and quotes its bounded result as file context for
+   the provider turn. Permission blocks and read failures use a separate
+   `file_reference_error` block with a `blocked` or `failed` status. The
+   prefetch runs outside assistant tool batches and creates no tool transcript
+   row. Restoring the reference preserves its path and range metadata.
 7. snapshot the effective shell ID and dialect for the turn
 8. start pi turn with the resolved session configuration and effective
    thinking level; HTTP 429 setup and stream failures use the runtime-owned
@@ -199,8 +241,11 @@ claim the same counter, so a setup 429 followed by a stream 429 cannot reset or
 multiply the budget. The captured response status is applied before classifying
 the provider message in both phases, so a generic 429 body still enters the
 429 budget while known non-retryable classifications remain terminal. Explicit
-billing/account exhaustion (including `insufficient_quota` and spend-limit
-codes) is terminal `PROVIDER_ERROR` even with HTTP 429. The main session and
+billing/account exhaustion (including `insufficient_quota`, spend-limit
+codes, Zhipu/Z.ai usage-limit code `1308`, Anthropic "credit balance is too
+low", DashScope `Arrearage` / "access denied … account is in good
+standing", and Volcengine Ark `AccountOverdueError` / `overdue balance`)
+is terminal `PROVIDER_ERROR` even with HTTP 429. The main session and
 builtin subagents use the same controller and policy.
 
 429 retries are silent at the transcript lifecycle: no intermediate assistant
@@ -218,6 +263,13 @@ at 2 seconds and grows exponentially with up to 25% positive jitter; every
 server or calculated value is capped at 30 seconds. The runtime captures the
 failed response status and headers from fetch because pi-ai's ordinary response
 callback only covers an established response.
+
+The main turn's idle watchdog measures each active provider attempt separately;
+retry backoff is outside that clock. Its default is 180 seconds with no provider
+events. `PI_DESKTOP_STREAM_IDLE_TIMEOUT_MS` keeps the 30-second positive minimum,
+and `0` disables the watchdog. A genuine stall aborts that attempt before recovery
+starts another one. It does not abort the retry loop's user-owned signal or spend
+an additional retry merely because a requested backoff elapsed.
 
 Non-429 transient failures share their own bounded response-recovery budget of ten
 retries after the initial attempt, for eleven provider attempts total. The budget
@@ -263,13 +315,34 @@ re-executed. Other malformed context remains subject to strict validation.
 Tool token estimates are optional telemetry: an invalid call identity must not
 prevent the corresponding terminal tool event from being delivered.
 
+Complete Qwen-style `<tool_call><function=Name><parameter=...>...</parameter>
+</function></tool_call>` blocks emitted as assistant text for a known tool
+receive a visible `TOOL_CALL_NOT_EXECUTED` diagnostic on that response. This
+also applies when normal text precedes the block or structured sibling calls
+execute successfully. The original text is preserved; the affected message
+has error status, while valid structured calls and normal continuation remain
+unchanged. Text is never parsed into executable arguments, tools are never
+silently activated, and no provider retry is spent. Fenced, inline, quoted and
+indented examples, unknown tool names and incomplete blocks are not diagnosed.
+This is a conservative format diagnostic, not a general XML parser or proof
+that the model intended an action.
+
 Before surfacing a pre-stream `PROVIDER_ERROR` for HTTP 400/422 whose message
 ends in `(no body)`, the runtime makes at most one silent repair attempt with
 the generated output-limit fields removed: `max_tokens`,
-`max_completion_tokens`, and `max_output_tokens`. This repair does not consume
+`max_completion_tokens`, and `max_output_tokens`. The same one attempt clamps
+those fields down to the ceiling when the body states one (`at most N
+completion tokens`, `max_tokens: N > M, which is the maximum allowed number of
+output tokens`, `expected a value <= N`, a `max_tokens` range such as
+DeepSeek's `valid range of max_tokens is [1, N]` or DashScope's `Range of
+max_tokens should be [1, N]`, or Groq's `max_tokens must be less than or equal
+to N`) instead of deleting them.
+Anthropic rejects a request that omits `max_tokens`. A field that is absent or
+already within the ceiling is left unchanged. Credit exhaustion and context
+overflow stay on their existing terminal paths. This repair does not consume
 the transient retry budget or add backoff, and the caller's `onPayload` rewrite
-remains active. A second opaque failure is terminal, and an abort before the
-repair starts prevents the repair request.
+remains active. A second failure of the same kind is terminal, and an abort
+before the repair starts prevents the repair request.
 
 The non-429 delay honors the server first: `retry-after-ms`, `retry-after`
 seconds, then `retry-after` HTTP-date, capped at 8 seconds. Captured headers are
@@ -371,8 +444,8 @@ retriable `EMPTY_MODEL_RESPONSE`, which gives the transcript its normal retry
 action. No empty assistant message is persisted in either case.
 
 A Host-ledger completion notice (ADR 0239, D446) is the narrow exception:
-its prompt already permits no acknowledgement. Main resolves the queued message
-by ID, verifies its target session, and constructs provenance from the ledger.
+its prompt already permits no acknowledgement. `session.beginTurn` verifies
+the queued dispatch and returns frozen text and provenance from the Host ledger.
 The runtime accepts silence only for `kind: completion` targeting the current
 session with nonempty message and reply-to IDs. A silent notice reply emits its
 normal completed message and terminal lifecycle without a recovery request or
@@ -430,6 +503,20 @@ See E2E-146a.
 The complete visible transcript and the model context are separate views of
 the same session. A durable checkpoint summarizes older model context while
 the renderer continues to show every original user, assistant, and tool row.
+
+Responses text explicitly marked `commentary` is progress, not a subagent
+report, one-shot result, or final answer. Signed transcript rows retain the
+provider's original text for replay. Unmarked text is treated as before.
+
+When restoring a checkpoint, tool-call reconstruction respects its
+`throughMessageId` boundary. A surviving tool row must not attach its call to
+an assistant that the checkpoint removes. Legacy checkpoints can cut through
+a tool batch; the surviving rows reconstruct a carrier after the boundary from
+their stored call ids, names, and arguments, retaining the original carrier's
+provider/model identity and function-call signatures. A call-only assistant
+with no remaining content still anchors the checkpoint. This changes only the
+model projection: stored history is not rewritten, results are not discarded,
+and historical tools are not executed again (issue #2306).
 
 PI-Desktop uses pi-agent-core for the agent loop and stable agent/event/tool
 types, and pi-ai for provider-facing requests and message estimation. The
@@ -509,6 +596,10 @@ decides what a *successful* checkpoint leaves behind:
   retention limit below; if that message crosses the limit it is truncated
   rather than dropped (`[checkpoint truncated: this message crossed the
   retained context budget]`).
+  When the summary is nonempty and there is no reasoning to replay, the model
+  receives the retained request before the checkpoint and any newer messages
+  after it. The checkpoint describes the current state of the original goal
+  (issue #2512). Reasoning replay stays between the summary and the user tail.
 - A `completed_turn` checkpoint is created at a terminal turn boundary, before
   a new user prompt, or for manual compaction. It carries no naked historical
   user messages. The summary is authoritative for completed work, and the next
@@ -516,6 +607,7 @@ decides what a *successful* checkpoint leaves behind:
 - A retained-tail fallback carries its recent window in both modes, because the
   alternative is an empty context; the mode still decides whether it has to
   keep the active task's user message as well.
+  Its recovery notice precedes that window even if only the user message fits.
 - The `fresh_window` family remains the deliberate no-summary exception from
   ADR 0064 and always carries an empty tail.
 
@@ -526,7 +618,11 @@ and every record written before the marker existed — is normalized to its late
 user message only, so a restart cannot restore a sequence of
 executable-looking old requests. Dropping an assistant message also drops its
 tool calls, and the fallback drops the results of calls it did not keep, so no
-orphaned tool call or unmatched result can reach the provider. The retained tail
+orphaned tool call or unmatched result can reach the provider. Assistant
+thinking shares the same character budget as text. Answer text is reserved
+first; a thinking block that has to be shortened drops its provider signature,
+so the replay is not a mutated signed trace. A block that still fits keeps its
+signature, and redacted thinking is left unchanged. The retained tail
 is re-estimated with the summary before persistence and before continuation, so
 an oversized request still cannot pass the guard. A fallback also records
 `details.failureReason` — `no_new_history`, `summary_budget`,
@@ -548,12 +644,17 @@ and testable.
 
 **Model-facing surface.** `new_context` takes no parameters and starts a new
 context window at the next turn boundary; it never clears or resets environment
-state. Two budget reminders are appended to the current turn's system prompt,
-each at most once per checkpoint window and reset when a checkpoint is
+state. Two budget reminders are appended to the tail of the current turn's
+request, each at most once per checkpoint window and reset when a checkpoint is
 installed: one when the remaining budget falls to
 `clamp(hardLimit * 0.15, 8k, 32k)`, asking the model to start closing out, and
 one at 2,000 tokens remaining, telling it to write down whatever must survive.
-Neither reminder is persisted or shown in the transcript.
+A reminder never rewrites the request prefix (issue #2458): where the model
+keeps mid-conversation system messages in place it is a `context_budget` system
+section that expires at the next checkpoint; elsewhere, because pi-ai folds
+every system update into the leading system message, it is a request-only user
+message that is neither persisted nor carried into the next run. Neither
+reminder is shown in the transcript.
 
 The hard boundary is the model context window minus request headroom. Automatic
 compaction starts at 90% of `hardLimit`; this deterministic margin is not
@@ -573,7 +674,10 @@ rejects. None of these values are configurable.
 number, corrected against observed request usage. The runtime estimator anchors
 on the last assistant usage and delegates provider-message estimation to
 pi-ai, whose 1.1.0 text estimate is 3.5 characters per token; text truncation
-converts token budgets with the same ratio. Desktop-only rows keep the existing
+starts from that ratio, then shrinks the cut until the output-cap estimate
+(chars/4 plus the CJK correction) fits the same token budget. Retained tails,
+checkpoint user messages, and a delegate's retained task brief share that
+bound. Desktop-only rows keep the existing
 character heuristic. With no usage
 anchor, the budget also computes the output-cap estimator
 over non-system conversation messages plus the current system prompt and active
@@ -583,6 +687,19 @@ and schemas exactly once. The budget uses the larger of this full-request
 estimate and the calibrated message estimate. This is a hard floor before the
 first calibration sample and prevents counting overhead twice after an
 unanchored residual has learned it.
+
+For a usage anchor, the runtime takes the larger of the reported total and the
+request's input, output, cache-read and cache-write buckets. The inspector
+shows the bucket sum; reasoning is already included in output. This prevents a
+gateway's total that omits cached input from delaying compaction, while keeping
+the total-based guard when bucket details are incomplete. Billing totals remain
+unchanged.
+
+Pi usage conversion retains explicitly supplied finite, nonnegative cache-read
+and cache-write counts, including zero, through physical-request observation,
+history replay and operation deduplication. Missing or invalid cache counts
+remain absent, so consumers can distinguish a known zero from unavailable
+usage. Previously stored missing fields are not backfilled as zero.
 
 The calibration still measures the two errors separately — per-character bias
 as a scale-free ratio over the guessed tail, and an unanchored residual as a
@@ -617,7 +734,9 @@ request. The automatic summary request retries transient provider failures
 under a bounded pi-ai retry policy (3 retries, 2s/4s/8s backoff, cancelled by
 Stop); deterministic failures such as quota or auth return at once. The
 preflight guard sizes the prompt pi actually serializes — tool results already
-capped — rather than the raw messages, and when that prompt still exceeds the
+capped — rather than the raw messages, with the CJK correction the output-cap
+estimator carries (Han, kana, and Hangul run ~1 token per character, not the
+1/3.5 the chars-per-token baseline bills), and when that prompt still exceeds the
 window it tries exactly one reduced input (tool results cut to a short prefix,
 thinking dropped, no message removed). If even that input does not fit, the range
 is split into contiguous chunks that each do: at most 16 requests, each carrying
@@ -633,9 +752,16 @@ The complete transcript remains durable and visible, while the next model
 request receives only that recovery checkpoint and applicable tail. The
 lifecycle event marks this as `fallback: "retained_tail"`, and the checkpoint's
 mark carries the same `fallback`, so the renderer shows a warning and labels
-the transcript row as a failed summary rather than a false success. If the
-fallback cannot be prepared, persisted, or kept below the safe budget, the user
-row and an assistant error remain durable and no provider request starts.
+the transcript row as a failed summary rather than a false success. The window
+is sized from the local estimate while installation re-estimates with the
+calibrated one, so a window the calibrated estimate still puts at or above the
+safe budget is halved and retried, down to 1/128 of its first size, before the
+recovery gives up (issue #2494). If the fallback cannot be prepared, persisted,
+or kept below the safe budget, the user row and an assistant error remain
+durable and no provider request starts. That `CONTEXT_COMPACTION_FAILED` error
+is classified as local (`details.origin: "local"`), so it carries no stream
+timings or HTTP status from an earlier request, and its message names the
+checkpoint failure that caused it.
 Provider-reported context overflow is the last recovery layer: omit the failed
 assistant from model context, compact once, and retry once. A second overflow
 remains terminal and is reported as `CONTEXT_TOO_LARGE`: the error classifier
@@ -658,7 +784,17 @@ own collector, which recognizes the lowercase spellings `read` / `write` /
 preparation (`withPiFileOpToolNames`): nothing stored changes, and every other
 tool name is left spelled the way we register it. Without that conversion a
 checkpoint's `readFiles` / `modifiedFiles` and the `<read-files>` section of a
-summary were always empty (D618).
+summary were always empty (D618). Codex-shaped compaction folds pi's retained
+tail into that same summary, and the runtime records file operations from the
+folded tail as well, so a file touched only inside the recent-token window
+still appears in the checkpoint lists and summary tags. The stored tool call keeps
+the argument spelling the model sent, because `normalizeToolParams` folds
+alias names only when the call executes (D273). The collector therefore reads
+the path from `path` or from the same aliases (`file_path`, `filepath`,
+`filePath`, `filename`, `fileName`, `file`), with the same precedence.
+Calls on an assistant that stopped with `error`, `aborted`, or `deferred` are
+not counted: pi returns before executing them, and the rebuilt context drops
+the same turns, so they never read or changed a file.
 
 A delegate (§5f) runs the same derivation against its own resolved model and
 compacts at its own turn boundaries, without a durable checkpoint chain of
@@ -717,8 +853,8 @@ submitted Markdown bytes in a new immutable
 structured title/question in `plan_approvals`, and moves the live state to
 `awaiting_approval`.
 
-Plan/Goal requests retain Write/Edit declarations and, when subagents are
-configured, the Task/TaskWait/TaskList/TaskStop declarations. They are marked
+Plan/Goal requests retain Write/Edit and TaskWait/TaskList/TaskStop declarations,
+plus Task when subagents are configured. They are marked
 unavailable in the active mode. The execution allowlist remains unchanged:
 prohibited calls are blocked before extension call hooks and handlers, and a
 handler retained across a mode change rechecks that mode before executing.
@@ -845,7 +981,8 @@ safety bound, and restored history has a 30 MB aggregate raw-byte budget.
 The newest refs are considered first; all eligible images remain image blocks
 when the history fits, while over-budget or oversized images become safe
 `@path` fallbacks; so do images whose header reports a longest edge above
-8000 px (D675). Every provider request also replaces any image block past that
+8000 px (D675). A pixel-limit rejection does not consume the aggregate byte
+budget, so an older image that still fits is inlined. Every provider request also replaces any image block past that
 pixel limit, in user prompts and tool results alike, with a text notice naming
 its size, so a session that already holds one recovers. An image whose message names it inline (`inlinePath`) is
 spliced back into the prompt at that position, so a restored turn keeps the
@@ -935,11 +1072,11 @@ not override the parent session by default: they follow `auto` completely
 their normal approval behavior. An explicit builtin or user scope remains an
 intentional override.
 
-**Tools (ADR 0089).** Delegation is a four-tool lifecycle, built only in Agent
-mode and only when the catalog is non-empty, and all four belong to the Agent
-core set rather than the on-demand catalog of §7.1:
+**Tools (ADR 0089).** Task requires a non-empty effective role catalog. Its
+job controls belong to the core set, not the on-demand catalog of §7.1.
+Execution requires an agent-level mode or stage:
 
-- `Task(agent, task, description?, model?, resume?)` — validates its arguments (an
+- `Task(agent, task, description?, model?, resume?, userRequest?, scope?)` — validates its arguments (an
   unknown `agent`, an empty `task`, an unresolvable model pin and a definition
   whose tools are all unavailable each return a tool error explaining the
   failure rather than throwing), starts the delegate **in the background**, and
@@ -973,12 +1110,34 @@ core set rather than the on-demand catalog of §7.1:
   The Task definition catalog displays each default model and treats omitting
   or repeating that key as keeping the default. See
   [ADR subagent-model-opt-in](../../adr/subagent-model-opt-in.md).
+  For a YAML mode bundle, the private role list is the entire default catalog.
+  Explicit global inclusion adds only active, project-authorized definitions;
+  private names win. A role pin is not a dispatcher permission: switching away
+  from a private role's primary pin requires explicit approval for that task,
+  in addition to model availability. Each fallback may select its own thinking
+  level. Neither the bundle nor a task can change the parent session model.
+  Electron Main keeps the bundle in the catalog and complete Host snapshots.
+  The sidecar receives the mode's execution definition without bundle metadata
+  on prompt dispatch and run release; resolved skill and subagent catalogs
+  travel separately on launch.
   When a model key is not pre-resolved, the runtime asks Electron main to resolve it
-  on-demand via the `provider.resolveSubagentModel` RPC. The started `Task`
+  on-demand via the `provider.resolveSubagentModel` RPC. If the Task call is
+  cancelled while the request is pending, a late reply cannot populate the
+  parent turn's model grant cache. The started `Task`
   result details record the effective `modelId` and resolved `thinkingLevel`
   used for that run. The level is resolved after inheritance and target-model
   capability clamping; `omit` records that no provider thinking override was
   sent.
+  When the user names an expert, `userRequest` contains only the original words
+  addressed to that expert. `task` supplies the coordinator's separate context.
+  A quote does not grant permission. A new task may set `scope.write` to a list
+  of workspace paths. Omission preserves existing access, an empty list denies
+  all writes, and opaque tools are withheld when their writes cannot be checked.
+  A resume cannot change the original role, model selection or write boundary.
+- `TaskSend(delegationId, instruction)` queues a correction for the same running
+  child in this conversation. `TaskList` and `TaskWait` distinguish queued,
+  delivered at a child boundary, and undelivered at cancellation or settlement.
+  Sending a correction never replaces the role, its model, or its permissions.
 - `TaskWait(delegationIds?, mode?, minCompleted?, timeoutSeconds?)` — converges
   on running delegations (defaults to all of them) and returns their reports;
   `mode: "any"` with `minCompleted` converges as soon as the first N settle.
@@ -1314,8 +1473,11 @@ spawned worker inherits the initiating session's project and permission
 ceiling.
 
 Session messages are framed as agent-provided task data and never become new
-human authorization. A completion callback is durable and at-most-once, and
-does not automatically trigger another callback. This path does not restore
+human authorization. Completion callbacks are durable and at-most-once per
+originating delivery. Live prompts and restored history carry their readable
+report text inside the same agent-data frame; receipt IDs stay in provenance.
+Compatible queued callbacks may share one actual turn, never a running human
+turn via steering, and do not trigger another callback. This path does not restore
 the withdrawn `A2A` or `Peer` tools and does not change `Task`, `TaskWait`,
 `TaskList`, or `TaskStop` semantics.
 
@@ -1423,11 +1585,16 @@ a published vendor host (`NAMED_ENDPOINT_PRESETS`), on the
 and not on the OpenCode path that already carries its own session header
 (§6.2):
 
-- For Completions and Anthropic, the built model's `compat` gains
+- For Completions, the built model's `compat` gains
   `sendSessionAffinityHeaders: true` with
-  `sessionAffinityFormat: "openai"`, so the adapter writes `x-session-affinity`
-  and `x-client-request-id` beside `session_id`. That default is spread under
-  the row's own `compat`, so an explicit catalog entry still wins.
+  `sessionAffinityFormat: "openai-nosession"`, so the adapter writes
+  `x-session-affinity` and `x-client-request-id` without `session_id`. Strict
+  gateways can reject the underscore header before authentication (issue
+  #2278); the two hyphenated headers preserve session routing. Anthropic keeps
+  `sendSessionAffinityHeaders: true` with `sessionAffinityFormat: "openai"`,
+  which emits only `x-session-affinity` on that adapter. These defaults are
+  spread under the row's own `compat`, so an explicit catalog entry still wins,
+  including an explicit Completions `openai` format requiring `session_id`.
 - A custom Responses endpoint keeps the adapter's existing `session_id`,
   `x-client-request-id`, and `prompt_cache_key`; agent-runtime adds the stable
   `x-session-affinity` alias through stream options so a reverse proxy can
@@ -1589,10 +1756,8 @@ execution activation rules:
 - Agent: `Skill` whenever the skill catalog is non-empty (D404, ADR 0230) — the
   `# Skills` section and a user-typed `/skill:<skill-id>` both ask the model to call
   it, and a tool that is missing from the schema cannot be called at all
-- Agent: `Task`, `TaskWait`, `TaskList`, and `TaskStop` as well, whenever the
-  subagent catalog is non-empty (§5f) — a capability the model has to go
-  looking for is one it will not use, and the delegation lifecycle is worth
-  the extra schemas per request
+- Agent: `TaskWait`, `TaskList` and `TaskStop` for session jobs, plus `Task`
+  when the subagent catalog is non-empty (§5f)
 - Plan: `Read`, `Glob`, `Grep`, `BrowserPreview`, and `Bash`
 - both modes: `ToolSearch` when at least one deferred capability exists
 
@@ -1782,23 +1947,20 @@ merging to the user, and how to resolve a merge conflict).
 | tools | sequential by default |
 | `Task` calls in one assistant message | parallel; 10 running delegates per session (ADR 0089) |
 
-Tool concurrency is expressed through pi execution modes. In the parallel read batches,
-`Read`, `Glob` and `Grep` are parallel candidates; all other catalog tools remain
-sequential. Task-only batches retain parallel fan-out, while a batch that mixes
-`Task` with any of those file-reading tools is kept sequential: a read before
-`Task` finishes before the delegate starts, and a read after a writable `Task`
-waits for that delegate to settle before dispatching to Host, while `Task` stays
-non-blocking inside that batch too (ADR 0089). Parent and delegate path
-instruction updates happen during ordered preparation before parallel execution,
-and mutate only their own prompt.
-Delegates issue
-host calls independently, and host-core's one-mutation-per-session admission
-keeps writes from tearing but leaves two same-path mutations unordered, so the
-sidecar serializes `Write`/`Edit` calls (and coordinates `Read` against in-flight
-`Write`/`Edit` on the same workspace path) that target the same normalized path
-before they reach the host; calls on different paths never wait on each other.
-This is what keeps the per-path edit-recovery rules of
-`03-tools-and-permissions.md` §4d meaningful under fan-out.
+Tool concurrency uses pi's ordered preparation and source-order result contract.
+Read/Glob/Grep remain parallel; Write/Edit join only after the local Host
+file-batch capability handshake. Legacy and remote Hosts keep write batches
+sequential. Eligible batches register calls in source order and seal before
+execution. Host permission checks precede identity resolution; Host orders
+conflicting same-batch calls by source ordinal and atomically grants resources
+with capacity. Native file identities cover aliases across parent/delegate and
+session calls. Unknown identities and namespace changes fence conservatively.
+The actual blocking task retains its permit after transport cancellation.
+Supported calls bypass sidecar PathMutex; legacy calls retain it. Existing
+mutation-recovery rules remain in force. See `03-tools-and-permissions.md` §0
+and ADR `host-file-batch-admission` for identity, lifecycle and scope limits.
+Task-only fan-out and Task/file mixed-batch completion barriers are unchanged;
+parent and child path instruction preparation only updates their own prompt.
 
 Selecting another project tab affects only the visible shell workspace. It
 does not dispose, abort, or re-root a runtime belonging to another session.
@@ -1930,6 +2092,10 @@ and compaction. Dispatch thinking normalization uses the resolved physical Pi
 model; native null/unsupported mappings remain unavailable without mutating
 saved preferences. Agent bookkeeping and omitted request reasoning are distinct.
 
+For a repeated operation ID with equal total tokens, a partial snapshot
+preserves observed cache and reasoning counts when it omits those fields.
+Known pricing can still be filled in without charging the operation twice.
+
 Every physical stream attempt has an operation identity before dispatch. Usage
 survives stream/result projection and events through Host/remote/renderer paths;
 retries and images retain physical account/model attribution. Nested immediate
@@ -1937,6 +2103,86 @@ parent and owning Task remain distinct. The migration does not add coding-agent
 AgentSession, Codemode or virtual routing. See the coding-agent design review for
 future adoption conditions.
 
+
+### Session job controls
+
+Agent-mode TaskWait, TaskList and TaskStop are available even without configured
+subagents. Task itself still requires a subagent catalog. Plan/Goal retain the
+declarations for conversation compatibility and reject their execution.
+
+Bash background startup and Task startup return an additive `job: {kind, id}`
+reference, where kind is `bash` or `delegation`; their original identifiers
+remain available. TaskList preserves `delegations` and `resumable` and adds
+`backgroundJobs: {supported, tasks}`. Delegation summaries also include job
+references. Bash summaries contain no logs. The command preview retains the
+first 1 KiB at a UTF-8 boundary. `commandTruncated` marks a shortened command
+independently of output truncation; older Hosts may omit the field.
+
+TaskWait and TaskStop accept one explicit `job`. For a delegation job,
+`delegationIds` may be omitted, empty, or contain only that job's id (duplicates
+are harmless); conflicting or malformed selectors fail before dispatch with
+instructions to omit `job` for multi-subagent selection. `mode` and
+`minCompleted` are ignored for this single-target form; TaskWait still honors
+`timeoutSeconds`. For a Bash job, `delegationIds` may be omitted or empty,
+`mode` may be omitted, `all`, or `any`, and `minCompleted` may be omitted or 1.
+These redundant single-target options do not change the selected Bash job.
+Nonempty delegation IDs (even the Bash job ID), malformed options, or a
+completion count other than 1 fail before dispatch with corrective usage
+instructions. Omitting
+`job` preserves the existing delegation defaults, including stop-all-delegates.
+A Bash job never joins those implicit target sets. A legacy backgroundTaskId
+can be addressed as `{kind: "bash", id: backgroundTaskId}`.
+
+For Bash, TaskWait returns a snapshot with state, nullable exitCode,
+stopRequested, separate stdout/stderr tails and truncated. Each stream is
+bounded to 8 KiB at UTF-8 boundaries; truncation also reflects Host ring loss.
+Reads are repeatable and do not consume desktop output. The wait defaults to
+600 seconds and accepts 1–900 seconds. `details.status` describes the wait
+(completed/timeout/interrupted), independently of the job's state. New input
+interrupts the wait; cancelling the parent releases it without stopping Bash.
+TaskStop returns completed or stopPending based on the actual snapshot. A
+stopRequested flag alone does not confirm termination. Cancelling TaskStop
+before dispatch leaves the job alone. After dispatch, cancellation releases
+the caller's wait while Host continues processing the stop request.
+
+The wait deadline includes capability discovery and in-flight requests.
+On timeout the tool returns its last observed snapshot. If the first
+observation has not arrived, it returns the job reference with
+`snapshotAvailable: false` and no process state. Transcript rows identify
+explicit Bash targets and include background commands in mixed job lists.
+
+Bash is still owned by Host and does not keep the parent turn open. Completion
+is not auto-delivered by default; the opt-in continuation contract below is separate. Delegation report delivery and resumability retain their
+existing lifecycle. Runtime capability probing is connection-scoped; older
+Hosts and remote workspaces explicitly report Bash controls unavailable,
+while delegation controls remain usable. Transport and Host failures propagate.
+
 ### Shared prefix and scratch identity (#1926)
 
 The base runtime system section keeps shell dialect, scratch-variable syntax and temporary-file policy stable across sessions. The exact scratch directory is appended after project/memory context rather than embedded twice in the leading runtime rules. Bash tool descriptions retain their exact path guidance. This preserves a shared system-text prefix, without promising provider cache hits or changing history reconstruction.
+
+
+### Opt-in background completion continuation (#2143)
+
+`backgroundJobContinuationEnabled` defaults to false, including absent legacy settings.
+When enabled, local parent Agent Bash exposes optional `notifyOnExit` alongside
+`runInBackground`. The assistant may register follow-up for finite tests/builds;
+this is not another human approval. Existing session tool permissions still apply.
+Servers/watchers keep ordinary background behavior unless a continuation is explicitly
+registered. Remote, native-pi, delegated and contract-mode execution are out of scope.
+
+Host retains the original result while pending (at most 64 intents per Host). Both
+process exit/output drain and successful completion of the originating turn are
+required. Main uses trusted in-process identity through AgentHost admission; active
+work and queued user input win. Before dispatch Host atomically checks the intent,
+setting, source turn and destination turn, then marks it started. Results enter the
+transcript/context as a TaskWait tool result, not as a new user instruction. Output
+remains untrusted data and does not grant additional authority.
+
+A terminal TaskWait/TaskStop result observed by Main consumes pending delivery;
+raw RPC reads, UI log reads and timeouts do not. Failed acknowledgement suppresses
+local dispatch while it is retried. Stop, source-turn cancellation, session loss,
+leaving Agent mode, explicit cancellation and disabling the setting withdraw pending
+continuation. Withdrawal does not kill the process. Started turns are not interrupted
+by disabling the setting. Failed/ambiguous dispatch is not automatically retried;
+the original result remains available via TaskWait. Intent lives only with the Host.

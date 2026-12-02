@@ -1185,6 +1185,50 @@ fn view_contributions_require_permission_and_an_existing_entry() {
 }
 
 #[test]
+fn view_contributions_validate_placement_and_scope() {
+    let dir = tempdir().unwrap();
+    let write_view = |name: &str, extra: Value| {
+        let root = dir.path().join(name);
+        let mut view = json!({ "id": "a", "title": "A", "entry": "views/a.html" });
+        for (key, value) in extra.as_object().unwrap() {
+            view[key] = value.clone();
+        }
+        write_plugin(
+            &root,
+            capability_manifest(json!({ "views": [view] }), json!(["ui.view"])),
+            &[("views/a.html", "<html></html>")],
+        );
+        root
+    };
+
+    let sidebar = write_view("sidebar", json!({ "placement": "sidebar" }));
+    assert!(PluginManager::read_manifest(&sidebar).is_ok());
+    for scope in ["global", "project", "session"] {
+        let root = write_view(
+            &format!("scope-{scope}"),
+            json!({ "placement": "sidebar", "scope": scope }),
+        );
+        assert!(PluginManager::read_manifest(&root).is_ok());
+    }
+
+    let bad_placement = write_view("bad-placement", json!({ "placement": "composer" }));
+    assert!(read_manifest_err(&bad_placement).contains("placement must be"));
+    let bad_scope = write_view("bad-scope", json!({ "scope": "window" }));
+    assert!(read_manifest_err(&bad_scope).contains("scope must be global, project or session"));
+    let sidebar_selection = write_view(
+        "sidebar-selection",
+        json!({ "placement": "sidebar", "acceptsTranscriptSelection": true }),
+    );
+    assert!(read_manifest_err(&sidebar_selection)
+        .contains("cannot accept transcript selection in the sidebar"));
+    let docked_selection = write_view(
+        "docked-selection",
+        json!({ "placement": "workPanel", "acceptsTranscriptSelection": true }),
+    );
+    assert!(PluginManager::read_manifest(&docked_selection).is_ok());
+}
+
+#[test]
 fn bundled_plugins_refresh_from_disk_but_keep_user_state() {
     let ship = tempdir().unwrap();
     let plugin_manifest = |version: &str| {
@@ -2054,6 +2098,201 @@ fn global_shortcut_entries_are_validated() {
 }
 
 #[test]
+fn launcher_triggers_are_accepted_and_preserved() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("launcher-triggers");
+    let triggers = json!([
+        {
+            "id": "calculator",
+            "pattern": "^[0-9+\\-*/(). ]+$",
+            "title": { "en": "Calculator", "zh-CN": "计算器" }
+        },
+        {
+            "id": "kilometres",
+            "pattern": "^\\d+\\s*km$",
+            "flags": "iu",
+            "title": "Kilometres"
+        },
+        { "id": "handles", "pattern": "^@\\w+$" }
+    ]);
+    write_plugin(
+        &root,
+        capability_manifest(json!({ "launcherTriggers": triggers }), json!(["ui.panel"])),
+        &[],
+    );
+    let manifest = PluginManager::read_manifest(&root).unwrap();
+    let contributes = manifest.contributes.as_ref().expect("contributes parsed");
+    assert_eq!(contributes["launcherTriggers"], triggers);
+
+    // An empty list activates nothing, so it needs no permission.
+    let empty = dir.path().join("launcher-triggers-empty");
+    write_plugin(
+        &empty,
+        capability_manifest(json!({ "launcherTriggers": [] }), json!([])),
+        &[],
+    );
+    PluginManager::read_manifest(&empty).unwrap();
+}
+
+#[test]
+fn launcher_triggers_require_the_ui_panel_permission() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("launcher-triggers-no-permission");
+    write_plugin(
+        &root,
+        capability_manifest(
+            json!({ "launcherTriggers": [{ "id": "calc", "pattern": "^\\d+$" }] }),
+            json!(["ui.view"]),
+        ),
+        &[],
+    );
+    assert!(read_manifest_err(&root).contains("launcher triggers require the ui.panel permission"));
+}
+
+#[test]
+fn launcher_trigger_patterns_are_rejected_when_unsafe() {
+    let dir = tempdir().unwrap();
+    let cases: Vec<(&str, String)> = vec![
+        ("nested-quantifier", "(a+)+".to_string()),
+        ("nested-wildcard", "(.*)*".to_string()),
+        ("ambiguous-alternation", "(a|a)+".to_string()),
+        ("unbalanced-parens", "^(\\d+".to_string()),
+        ("unbalanced-brackets", "^[0-9+$".to_string()),
+        ("empty", "   ".to_string()),
+        ("over-long", format!("^{}$", "9".repeat(200))),
+    ];
+    for (name, pattern) in cases {
+        let root = dir.path().join(name);
+        write_plugin(
+            &root,
+            capability_manifest(
+                json!({ "launcherTriggers": [{ "id": "calc", "pattern": pattern }] }),
+                json!(["ui.panel"]),
+            ),
+            &[],
+        );
+        let error = read_manifest_err(&root);
+        assert!(
+            error.contains("launcher trigger calc pattern"),
+            "{name} should be rejected, got: {error}"
+        );
+    }
+}
+
+#[test]
+fn launcher_trigger_ids_and_flags_are_validated() {
+    let dir = tempdir().unwrap();
+
+    let duplicate = dir.path().join("launcher-triggers-duplicate");
+    write_plugin(
+        &duplicate,
+        capability_manifest(
+            json!({
+                "launcherTriggers": [
+                    { "id": "calc", "pattern": "^\\d+$" },
+                    { "id": "calc", "pattern": "^[0-9]+$" }
+                ]
+            }),
+            json!(["ui.panel"]),
+        ),
+        &[],
+    );
+    assert!(read_manifest_err(&duplicate).contains("duplicate launcher trigger id calc"));
+
+    let bad_id = dir.path().join("launcher-triggers-bad-id");
+    write_plugin(
+        &bad_id,
+        capability_manifest(
+            json!({ "launcherTriggers": [{ "id": "1calc", "pattern": "^\\d+$" }] }),
+            json!(["ui.panel"]),
+        ),
+        &[],
+    );
+    assert!(read_manifest_err(&bad_id).contains("launcher trigger id is missing or invalid"));
+
+    for (name, flags) in [
+        ("unknown", json!("x")),
+        ("duplicate", json!("ii")),
+        ("too-many", json!("ismuu")),
+        ("not-a-string", json!(42)),
+    ] {
+        let root = dir.path().join(format!("launcher-triggers-flags-{name}"));
+        write_plugin(
+            &root,
+            capability_manifest(
+                json!({ "launcherTriggers": [{ "id": "calc", "pattern": "^\\d+$", "flags": flags }] }),
+                json!(["ui.panel"]),
+            ),
+            &[],
+        );
+        let error = read_manifest_err(&root);
+        assert!(
+            error.contains("launcher trigger calc flags is invalid"),
+            "{name} flags should be rejected, got: {error}"
+        );
+    }
+}
+
+#[test]
+fn launcher_trigger_entries_are_capped_and_must_be_an_array() {
+    let dir = tempdir().unwrap();
+
+    let too_many = dir.path().join("launcher-triggers-too-many");
+    write_plugin(
+        &too_many,
+        capability_manifest(
+            json!({
+                "launcherTriggers": (0..9)
+                    .map(|index| json!({ "id": format!("slot{index}"), "pattern": "^\\d+$" }))
+                    .collect::<Vec<_>>()
+            }),
+            json!(["ui.panel"]),
+        ),
+        &[],
+    );
+    assert!(read_manifest_err(&too_many)
+        .contains("contributes.launcherTriggers allows at most 8 entries"));
+
+    let not_an_array = dir.path().join("launcher-triggers-not-an-array");
+    write_plugin(
+        &not_an_array,
+        capability_manifest(json!({ "launcherTriggers": "^\\d+$" }), json!(["ui.panel"])),
+        &[],
+    );
+    assert!(
+        read_manifest_err(&not_an_array).contains("contributes.launcherTriggers must be an array")
+    );
+
+    let not_an_object = dir.path().join("launcher-triggers-not-an-object");
+    write_plugin(
+        &not_an_object,
+        capability_manifest(json!({ "launcherTriggers": ["calc"] }), json!(["ui.panel"])),
+        &[],
+    );
+    assert!(read_manifest_err(&not_an_object)
+        .contains("contributes.launcherTriggers entry must be an object"));
+}
+
+#[test]
+fn collaboration_sidebar_is_a_data_free_opt_in() {
+    let dir = tempdir().unwrap();
+    for value in [
+        json!(true),
+        json!(false),
+        Value::Null,
+        json!({"renderer": "custom"}),
+    ] {
+        let valid = value == json!(true);
+        write_plugin(
+            dir.path(),
+            capability_manifest(json!({"sessionCollaborationSidebar": value}), json!([])),
+            &[],
+        );
+        assert_eq!(PluginManager::read_manifest(dir.path()).is_ok(), valid);
+    }
+}
+
+#[test]
 fn composer_transforms_require_permission_and_localized_titles() {
     let dir = tempdir().unwrap();
     let transform = json!({
@@ -2096,6 +2335,41 @@ fn composer_transforms_require_permission_and_localized_titles() {
         &[],
     );
     assert!(read_manifest_err(&malformed).contains("has an invalid title"));
+}
+
+#[test]
+fn model_context_contribution_requires_true_and_permission() {
+    let dir = tempdir().unwrap();
+    let valid = dir.path().join("valid");
+    write_plugin(
+        &valid,
+        capability_manifest(
+            json!({ "modelContext": true }),
+            json!(["agent.modelContext"]),
+        ),
+        &[],
+    );
+    assert!(PluginManager::read_manifest(&valid).is_ok());
+
+    let denied = dir.path().join("denied");
+    write_plugin(
+        &denied,
+        capability_manifest(json!({ "modelContext": true }), json!(["session.observe"])),
+        &[],
+    );
+    assert!(read_manifest_err(&denied)
+        .contains("model context require the agent.modelContext permission"));
+
+    let invalid = dir.path().join("invalid");
+    write_plugin(
+        &invalid,
+        capability_manifest(
+            json!({ "modelContext": false }),
+            json!(["agent.modelContext"]),
+        ),
+        &[],
+    );
+    assert!(read_manifest_err(&invalid).contains("contributes.modelContext must be true"));
 }
 
 #[test]
@@ -2444,4 +2718,181 @@ fn workspace_mcp_requires_valid_placement_and_a_backend_entry() {
             "{name}"
         );
     }
+}
+
+fn write_id_plugin(root: &Path, id: &str, marker: &str) {
+    fs::create_dir_all(root).unwrap();
+    fs::write(
+        root.join("manifest.json"),
+        json!({ "schemaVersion": 1, "id": id, "name": marker, "version": "1.0.0", "main": "main.js" })
+            .to_string(),
+    )
+    .unwrap();
+    fs::write(root.join("main.js"), format!("// {marker}\n")).unwrap();
+}
+
+fn local_install(source: &str) -> InstallOptions {
+    InstallOptions {
+        source: source.into(),
+        enable: true,
+        marketplace: None,
+        expected_shasum: None,
+        auto_update: false,
+        granted_permissions: None,
+    }
+}
+
+#[test]
+fn an_id_differing_only_in_case_cannot_take_over_an_installed_plugin() {
+    let dir = tempdir().unwrap();
+    let mut mgr = PluginManager::new(dir.path(), MarketChannel::Official, None);
+    let first = dir.path().join("src-first");
+    write_id_plugin(&first, "e2e.foo", "first");
+    mgr.install_from_path(first.to_str().unwrap(), local_install("installed"))
+        .unwrap();
+    let installed_main = mgr.installed_dir("e2e.foo").join("main.js");
+    fs::write(mgr.data_dir_for("e2e.foo").join("owner.txt"), "first data").unwrap();
+
+    let second = dir.path().join("src-second");
+    write_id_plugin(&second, "e2e.Foo", "second");
+    let install = mgr
+        .install_from_path(second.to_str().unwrap(), local_install("installed"))
+        .unwrap_err();
+    let dev = mgr.load_dev(second.to_str().unwrap()).unwrap_err();
+    for error in [install, dev] {
+        assert_eq!(
+            error.to_string(),
+            "PLUGIN_INVALID: id e2e.Foo differs from installed plugin e2e.foo only in letter case"
+        );
+    }
+
+    assert_eq!(fs::read_to_string(installed_main).unwrap(), "// first\n");
+    assert_eq!(
+        fs::read_to_string(mgr.data_dir_for("e2e.foo").join("owner.txt")).unwrap(),
+        "first data"
+    );
+    let ids: Vec<_> = mgr
+        .list()
+        .into_iter()
+        .map(|plugin| plugin.id)
+        .filter(|id| id.starts_with("e2e."))
+        .collect();
+    assert_eq!(ids, ["e2e.foo"]);
+
+    // Reinstalling the same id is still an ordinary upgrade.
+    mgr.install_from_path(first.to_str().unwrap(), local_install("installed"))
+        .unwrap();
+}
+
+#[test]
+fn a_valid_id_cannot_take_over_a_legacy_plugin_stored_under_its_sanitized_name() {
+    let dir = tempdir().unwrap();
+    let mut mgr = PluginManager::new(dir.path(), MarketChannel::Official, None);
+    let first = dir.path().join("src-first");
+    write_id_plugin(&first, "e2e.foo_bar", "first");
+    mgr.install_from_path(first.to_str().unwrap(), local_install("installed"))
+        .unwrap();
+    let installed_main = mgr.installed_dir("e2e.foo_bar").join("main.js");
+    let owner_file = mgr.data_dir_for("e2e.foo_bar").join("owner.txt");
+    fs::write(&owner_file, "legacy data").unwrap();
+
+    // Rewrite the state into what an older build persisted for the id
+    // `e2e.foo!bar`: the row and installed manifest keep the raw id, the
+    // directories carry its sanitized name.
+    let registry_path = dir.path().join("plugins/registry.json");
+    let registry = fs::read_to_string(&registry_path)
+        .unwrap()
+        .replace("\"e2e.foo_bar\"", "\"e2e.foo!bar\"");
+    fs::write(&registry_path, &registry).unwrap();
+    let manifest_path = mgr.installed_dir("e2e.foo_bar").join("manifest.json");
+    let manifest = fs::read_to_string(&manifest_path)
+        .unwrap()
+        .replace("\"e2e.foo_bar\"", "\"e2e.foo!bar\"");
+    fs::write(&manifest_path, manifest).unwrap();
+
+    // Restart on the new build.
+    let mut mgr = PluginManager::new(dir.path(), MarketChannel::Official, None);
+    let ids = |mgr: &PluginManager| -> Vec<String> {
+        mgr.list()
+            .into_iter()
+            .map(|plugin| plugin.id)
+            .filter(|id| id.starts_with("e2e."))
+            .collect()
+    };
+    assert_eq!(ids(&mgr), ["e2e.foo!bar"]);
+
+    for alias in ["e2e.foo_bar", "e2e.Foo_Bar"] {
+        let second = dir.path().join(format!("src-{alias}"));
+        write_id_plugin(&second, alias, "second");
+        let install = mgr
+            .install_from_path(second.to_str().unwrap(), local_install("installed"))
+            .unwrap_err();
+        let dev = mgr.load_dev(second.to_str().unwrap()).unwrap_err();
+        for error in [install, dev] {
+            assert_eq!(
+                error.to_string(),
+                format!("PLUGIN_INVALID: id {alias} would share storage with installed plugin e2e.foo!bar")
+            );
+        }
+    }
+
+    assert_eq!(fs::read_to_string(installed_main).unwrap(), "// first\n");
+    assert_eq!(fs::read_to_string(owner_file).unwrap(), "legacy data");
+    assert_eq!(fs::read_to_string(&registry_path).unwrap(), registry);
+    assert_eq!(ids(&mgr), ["e2e.foo!bar"]);
+}
+
+/// What the detail sheet reads comes from the catalog document, and the
+/// document is camelCase. The parser used to accept snake_case only, so a
+/// published readme, safety notes and publisher were recorded as null and the
+/// sheet showed none of them.
+#[test]
+fn detail_carries_readme_safety_notes_and_publisher() {
+    let _guard = lock_market_env();
+    let dir = tempdir().unwrap();
+    let catalog_path = dir.path().join("catalog.json");
+    let catalog = r##"{
+        "schemaVersion": 2,
+        "providerId": "official",
+        "catalogId": "pi-plugin-center",
+        "plugins": [{
+            "id": "pi.rich", "name": "Rich", "description": "has metadata", "author": "Rich Author",
+            "publisherId": "tioit-wang",
+            "readmeMarkdown": "# Rich\n\nA readme the sheet should render.",
+            "safetyNotes": "Reads nothing outside its own folder.",
+            "categories": ["themes"],
+            "versions": [{
+                "version": "1.0.0", "publishedAt": "2026-01-01T00:00:00Z",
+                "shasum": "abababababababababababababababababababababababababababababababab",
+                "url": "packages/pi.rich-1.0.0.piplug", "sizeBytes": 12,
+                "permissions": [], "minPiDesktop": ">=0.2.0"
+            }]
+        }]
+    }"##;
+    fs::write(&catalog_path, catalog).unwrap();
+    // Safety: test-only process env mutation, serialized by the market lock.
+    unsafe {
+        std::env::set_var(
+            "PI_DESKTOP_PLUGIN_MARKET_URL",
+            format!("file://{}", catalog_path.to_string_lossy()),
+        );
+        std::env::set_var("PI_DESKTOP_DATA_DIR", dir.path());
+    }
+
+    let mgr = PluginManager::new(dir.path(), MarketChannel::Official, None);
+    let detail = mgr.market_get("pi.rich").unwrap();
+    unsafe {
+        std::env::remove_var("PI_DESKTOP_PLUGIN_MARKET_URL");
+        std::env::remove_var("PI_DESKTOP_DATA_DIR");
+    }
+
+    assert_eq!(
+        detail.readme_markdown.as_deref(),
+        Some("# Rich\n\nA readme the sheet should render.")
+    );
+    assert_eq!(
+        detail.safety_notes.as_deref(),
+        Some("Reads nothing outside its own folder.")
+    );
+    assert_eq!(detail.summary.publisher_id.as_deref(), Some("tioit-wang"));
 }

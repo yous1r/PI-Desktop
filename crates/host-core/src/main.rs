@@ -3,9 +3,12 @@ mod agent_capabilities;
 mod artifacts;
 mod audit;
 mod background_tasks;
+mod computer;
 mod config_sync;
 mod data_relocation;
 mod db;
+mod file_batches;
+mod file_resources;
 mod keyboard;
 mod mcp_servers;
 mod mode_runs;
@@ -33,10 +36,13 @@ mod todos;
 mod tool_budget;
 mod tools;
 mod transcripts;
+mod turn_permissions;
 mod turn_queue;
 mod user_skills;
 mod user_subagents;
 mod visualizations;
+#[cfg(windows)]
+mod windows_relative;
 mod workspace;
 
 use std::sync::Arc;

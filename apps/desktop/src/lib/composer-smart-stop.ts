@@ -23,9 +23,12 @@ export type ComposerPluginPart =
     };
 
 export type ComposerDraftFileReference = {
+  size?: number;
+  localReference?: string;
+  lineRange?: import("@pi-desktop/shared").FileLineRange;
   path: string;
   name: string;
-  kind?: "image" | "file" | "session";
+  kind?: "image" | "file" | "session" | "directory" | "agent" | "skill";
   mimeType?: string;
   /** Visible inline token for a generated large-text paste reference. */
   token?: string;
@@ -44,6 +47,8 @@ export type ComposerPrefill = ComposerDraftSnapshot & {
 type AbortMessage = {
   role: string;
   content: string;
+  /** The typed form of a rewritten prompt (template, Skill, `@agent`). */
+  command?: string;
   thinking?: string;
   steering?: boolean;
 };
@@ -86,8 +91,13 @@ export function resolveComposerSmartStop<T extends AbortMessage>(
   return {
     kind: "restore",
     kept: lastUserIndex >= 0 ? messages.slice(0, lastUserIndex) : [...messages],
+    // Without a local snapshot the row is the source; its `content` is what
+    // the model was given, so the typed `command` is what the user gets back.
     draft: submitted?.draft ?? {
-      text: lastUserIndex >= 0 ? messages[lastUserIndex].content : "",
+      text:
+        lastUserIndex >= 0
+          ? (messages[lastUserIndex].command ?? messages[lastUserIndex].content)
+          : "",
       fileReferences: [],
     },
   };

@@ -181,6 +181,12 @@ when working in the host repository. Major gates include:
   skill catalogs/bodies; `agent.complete` for quota-spending one-shot completions.
 - `models.list`, `usage.read`, `session.read`, and the separate ownership-scoped
   `session.import`, `session.read.own`, `session.update.own`, `session.delete.own`.
+  `session.read.all`, `session.update.all`, and `session.delete.all` are the
+  wider family: they carry the same verbs over every live session, including the
+  conversations the user created in this app, and they are what
+  `pi.session.appendMessage` / `replaceMessages` / `deleteMessage` /
+  `truncateFrom` require. Declaring both a `.own` and a `.all` grant behaves as
+  `.all`; the user approves the wider name at install.
 - `provider.register` for manifest providers, `provider.oauth` for OAuth callbacks,
   `composer.transform` for draft transformations, `composer.suggest` for one
   dismissible placeholder line; these do not implicitly grant transcript reads.
@@ -312,6 +318,14 @@ host API surface; the separate Node plugin process is not yet an operating-syste
 sandbox, so only load code from a trusted source.
 
 ## Declarative contributions
+
+For host-rendered local session context, declare `ui.contextCards` and
+`contributes.contextCards: [{ id, title, previewCount?, order?, onAction? }]`.
+Export `onContextCardItems({ id, sessionId, locale })` from the ordinary main
+module; return at most 100 plain rows `{ id, title, detail?, status?, onSelect? }`
+(64 KiB total). Export `onContextCardAction({ id, sessionId, action, itemId?, locale })`
+for optional clicks. Action tokens are messages only to this plugin, not host
+commands. Use neither a panel nor a renderer entry for this surface.
 
 A file listed in `contributes.skills` is indexed for the Agent's `Skill` tool, so it needs
 `agent.prompt.inject`. Without that permission the file is simply ignored. Give each skill

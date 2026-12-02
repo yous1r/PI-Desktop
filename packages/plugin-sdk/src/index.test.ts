@@ -14,11 +14,21 @@ import {
   PLUGIN_PERMISSIONS,
   PLUGIN_VIEW_ICONS,
   type PluginProviderContrib,
+  type PluginManifest,
 } from "./index.js";
 
 const base = { schemaVersion: 1, id: "demo.x", name: "X", version: "0.1.0", main: "main.js" };
 
 describe("validateManifest", () => {
+  it("accepts only an explicit data-free collaboration sidebar opt-in", () => {
+    expect(validateManifest(base).ok).toBe(true);
+    expect(validateManifest({ ...base, contributes: { sessionCollaborationSidebar: true } }).ok).toBe(true);
+    for (const value of [false, null, "true", { component: "custom" }]) {
+      expect(validateManifest({ ...base, contributes: { sessionCollaborationSidebar: value } }).error)
+        .toMatch(/sessionCollaborationSidebar/);
+    }
+  });
+
   it("accepts and resolves English/Chinese panel titles", () => {
     const result = validateManifest({
       ...base,
@@ -82,6 +92,32 @@ describe("validateManifest", () => {
       },
     });
     expect(result.ok).toBe(true);
+  });
+
+  it("rejects ids that would share another plugin's directory or partition", () => {
+    for (const id of ["foo!bar", "foo/bar", "foo bar", "插件", ".", ".."]) {
+      expect(validateManifest({ ...base, id })).toEqual({
+        ok: false,
+        error: "manifest.id may only contain letters, digits, '.', '-' and '_'",
+      });
+    }
+    expect(validateManifest({ ...base, id: "e2e.foo." }).error).toBe("manifest.id must not end with '.'");
+    for (const id of ["con", "NUL.plugin", "com1.x"]) {
+      expect(validateManifest({ ...base, id }).error).toBe(
+        "manifest.id must not start with a Windows device name",
+      );
+    }
+    for (const id of [
+      "foo_bar",
+      "pi.browser",
+      "io.github.b1eight.pi-desktop-claude-theme",
+      "a..b",
+      "console.tools",
+      "com.example.x",
+      "com10.x",
+    ]) {
+      expect(validateManifest({ ...base, id }).ok).toBe(true);
+    }
   });
 
   it("accepts enabledByDefault as a boolean", () => {
@@ -387,6 +423,38 @@ describe("contributes.views", () => {
     );
   });
 
+  it("requires an explicit boolean for transcript selection", () => {
+    expect(validateContributions({
+      views: [{ ...view, acceptsTranscriptSelection: true }],
+    })).toBeUndefined();
+    expect(validateContributions({
+      views: [{ ...view, acceptsTranscriptSelection: "true" as never }],
+    })).toMatch(/acceptsTranscriptSelection must be a boolean/);
+  });
+
+  it("validates view placement and scope", () => {
+    expect(validateContributions({ views: [{ ...view, placement: "sidebar" }] })).toBeUndefined();
+    for (const scope of ["global", "project", "session"] as const) {
+      expect(validateContributions({ views: [{ ...view, scope }] })).toBeUndefined();
+      expect(validateContributions({ views: [{ ...view, placement: "sidebar", scope }] })).toBeUndefined();
+    }
+    expect(validateContributions({ views: [{ ...view, placement: "composer" as never }] })).toMatch(
+      /placement must be one of/,
+    );
+    expect(validateContributions({ views: [{ ...view, scope: "window" as never }] })).toMatch(
+      /scope must be one of: global, project, session/,
+    );
+  });
+
+  it("keeps sidebar pages out of the transcript selection menu", () => {
+    expect(
+      validateContributions({ views: [{ ...view, placement: "sidebar", acceptsTranscriptSelection: true }] }),
+    ).toMatch(/cannot accept transcript selection in the sidebar/);
+    expect(
+      validateContributions({ views: [{ ...view, placement: "workPanel", acceptsTranscriptSelection: true }] }),
+    ).toBeUndefined();
+  });
+
   it("requires both locales for a localized title", () => {
     expect(
       validateContributions({ views: [{ ...view, title: { en: "Changes" } as never }] }),
@@ -646,6 +714,25 @@ describe("contributes.globalShortcuts", () => {
     expect(
       validateContributions(withShortcuts(shortcuts.slice(0, MAX_GLOBAL_SHORTCUTS_PER_PLUGIN))),
     ).toBeUndefined();
+  });
+});
+
+describe("contributes.launcherTriggers", () => {
+  it("types a declared trigger and keeps it on the parsed manifest", () => {
+    const contributes: NonNullable<PluginManifest["contributes"]> = {
+      launcherTriggers: [
+        {
+          id: "calculator",
+          pattern: "^[0-9+\\-*/(). ]+$",
+          title: { en: "Calculator", "zh-CN": "计算器" },
+        },
+        { id: "kilometres", pattern: "^\\d+\\s*km$", flags: "iu", title: "Kilometres" },
+      ],
+    };
+    expect(validateContributions(contributes)).toBeUndefined();
+    const result = validateManifest({ ...base, permissions: ["ui.panel"], contributes });
+    expect(result.ok).toBe(true);
+    expect(result.manifest?.contributes?.launcherTriggers).toEqual(contributes.launcherTriggers);
   });
 });
 
@@ -975,8 +1062,13 @@ describe("contributes.providers", () => {
         },
       }).error,
     ).toMatch(/defaultThinkingLevel must be a string/);
+    expect(
+      validateManifest({
+        ...perm,
+        contributes: { providers: [{ ...provider, models: [{ ...provider.models[0], allowEmptyThinkingSignature: "yes" as never }] }] },
+      }).error,
+    ).toMatch(/allowEmptyThinkingSignature must be a boolean/);
   });
-
   it("requires provider.oauth and accepts a declared OAuth provider", () => {
     const oauthProvider: PluginProviderContrib = {
       ...provider,

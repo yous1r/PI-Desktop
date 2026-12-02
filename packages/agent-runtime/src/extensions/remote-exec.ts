@@ -28,7 +28,7 @@ export async function remoteExtensionExec(
         if(bytes>maxBuffer)throw Object.assign(new Error("Extension process output limit exceeded"),{errorCode:"LIMIT_EXCEEDED"});
         if(chunk.stream==="stdout")stdout+=chunk.text;else stderr+=chunk.text;
       }
-      if(result.exit && !result.more)return{stdout,stderr,code:result.exit.code??143,killed:Boolean(result.exit.reason || result.exit.signal)};
+      if(result.exit && !result.more){const truncated=result.exit.reason==="output-limit";const exitCode=result.exit.code??143;return{stdout,stderr,code:truncated&&exitCode===0?1:exitCode,killed:Boolean(result.exit.reason || result.exit.signal),truncated};}
     }
   } finally {signal.removeEventListener("abort",abort);await call("close").catch(()=>undefined);}
 }

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { AgentHost } from "./agent-host.js";
 import type { ApprovalPort } from "./approvals.js";
-import type { RuntimePort, SessionPort, SessionSummary } from "./ports.js";
+import { MemoryQueueStore, type RuntimePort, type SessionPort, type SessionSummary } from "./ports.js";
 import { HOST_MAINTENANCE_LEASE_MS, MaintenanceAdmission, type MaintenanceBusyState } from "./maintenance-admission.js";
 
 const idle = (): MaintenanceBusyState => ({
@@ -88,7 +88,7 @@ class FakeApprovals implements ApprovalPort {
   async listPendingTools() { return []; }
 }
 
-function hostFixture(gate: MaintenanceAdmission | undefined) {
+function hostFixture(gate: MaintenanceAdmission | undefined, queueStore?: MemoryQueueStore) {
   const prompts: string[] = [];
   const runtime: RuntimePort = {
     async prompt(request) { prompts.push(request.sessionId); return { turnId: `rt_${prompts.length}` }; },
@@ -104,7 +104,7 @@ function hostFixture(gate: MaintenanceAdmission | undefined) {
     async get(sessionId) { return sessions.get(sessionId) ?? null; },
     async history() { return { items: [], hasMore: false }; },
   };
-  const host = new AgentHost({ runtime, sessions: port, approvals: new FakeApprovals(), ...(gate ? { gate } : {}) });
+  const host = new AgentHost({ runtime, sessions: port, approvals: new FakeApprovals(), queueStore, ...(gate ? { gate } : {}) });
   return { host, prompts };
 }
 
@@ -132,6 +132,44 @@ describe("agent host maintenance gate", () => {
     expect(counts.turns).toBe(1);
     expect(counts.queuedTurns).toBe(1);
     expect(counts.admissions).toBe(0);
+  });
+
+  it("counts a durable queue acceptance hook until it settles and never calls it for a retry", async () => {
+    const gate = new MaintenanceAdmission();
+    const queueStore = new MemoryQueueStore();
+    const { host, prompts } = hostFixture(gate, queueStore);
+    await host.start();
+    const params = {
+      sessionId: "s1", input: { text: "new Goal", startGoal: true },
+      context: { requestId: "goal-request" }, idempotencyKey: "goal-request",
+    };
+    let markEntered!: () => void;
+    let finishAcceptance!: () => void;
+    const entered = new Promise<void>((resolve) => { markEntered = resolve; });
+    const release = new Promise<void>((resolve) => { finishAcceptance = resolve; });
+    let accepted = 0;
+    const onAccepted = async () => {
+      accepted += 1;
+      markEntered();
+      await release;
+    };
+    const pending = host.enqueueTurn(owner, params, onAccepted);
+    try {
+      await entered;
+      expect(await queueStore.listAll()).toMatchObject([{ content: "new Goal", startGoal: true }]);
+      expect(prompts).toEqual([]);
+      expect(host.maintenanceBusyCounts()).toEqual({ turns: 0, queuedTurns: 1, admissions: 1 });
+      await expect(gate.acquire("competing", async () => ({ ...idle(), ...host.maintenanceBusyCounts() })))
+        .rejects.toMatchObject({ code: "HOST_BUSY" });
+    } finally {
+      finishAcceptance();
+    }
+    const first = await pending;
+    expect(prompts).toEqual(["s1"]);
+    expect(host.maintenanceBusyCounts().admissions).toBe(0);
+    expect((await host.enqueueTurn(owner, params, onAccepted)).turn.id).toBe(first.turn.id);
+    expect(accepted).toBe(1);
+    expect(prompts).toEqual(["s1"]);
   });
 
   it("keeps a queued turn from starting while the lease is held, and resumes after release", async () => {

@@ -5,12 +5,13 @@ import type { ContextCompactionFallback, ContextCompactionMark, ContextCompactio
 import type { AgentStatus } from "./sessions.js";
 import type { MessageUsage, ToolTokenUsage, UiMessage, VoiceOrigin } from "./messages.js";
 import type { PermissionDecision, Risk } from "./permissions.js";
-import type { ThinkingLevel } from "./models.js";
 import type { RacpPermissionMode } from "../racp.js";
 
 export type AgentPromptRequest = {
   sessionId: string;
   content: string;
+  /** Explicit user request to start a fresh builtin Goal, never inferred from text. */
+  startGoal?: boolean;
   /** Host-owned collaboration delivery; its durable record supplies the input. */
   sessionMessageId?: string;
   /** Attachments are resolved by Electron main and never trusted by the sidecar. */
@@ -48,22 +49,22 @@ export type AgentPromptRequest = {
    */
   viewingSessionId?: string | null;
   /**
-   * Per-turn permission ceiling override (spec §7.3): the effective mode the
-   * remote layer computed for this specific turn, which the runtime must apply
-   * for tool decisions instead of the session's stored mode. Absent means the
-   * session's stored mode is used. Accepted only when the requested mode is
-   * narrower than or equal to the session's mode; a wider request is refused
-   * before the turn starts. The bridge forwards this end-to-end so the
-   * host-core scoping (still pending, R1 leftover) can enforce it turn-locally
-   * once it lands.
+   * Per-turn permission ceiling (spec §7.3). Host-core records it on the
+   * durable turn and applies the stricter of it and the current session mode
+   * to every tool decision of that turn, including delegated work. It never
+   * widens or rewrites the session setting. Absent means no ceiling; a value
+   * the Host cannot record refuses the prompt.
    */
   permissionMode?: RacpPermissionMode;
 };
 
 export type AgentPromptAttachment = {
+  /** Main-owned selection id; metadata only, with no implicit file access. */
+  localReference?: string;
   path: string;
   name: string;
   kind: "image" | "file";
+  lineRange?: import("../file-line-reference.js").FileLineRange;
   mimeType?: string;
   size?: number;
   /**
@@ -118,6 +119,7 @@ export type QueuedTurnSummary = {
   id: string;
   sessionId: string;
   content: string;
+  startGoal?: boolean;
   sessionMessageId?: string;
   userMessageId?: string;
   voiceOrigin?: VoiceOrigin;
@@ -131,6 +133,7 @@ export type QueuedTurnSummary = {
 export type AgentQueuePushRequest = {
   sessionId: string;
   content: string;
+  startGoal?: boolean;
   sessionMessageId?: string;
   userMessageId?: string;
   voiceOrigin?: VoiceOrigin;
@@ -154,6 +157,8 @@ export type AgentCompactResponse = {
 export type ToolPermissionRequest = {
   requestId: string;
   sessionId: string;
+  /** Originating runtime turn when known; not necessarily the session's current turn. */
+  turnId?: string;
   toolCallId: string;
   toolName: string;
   argsPreview: unknown;

@@ -64,3 +64,7 @@ repository rules.
 ## StepFun Plan
 
 See [StepFun Plan setup](stepfun.md) for the subscription endpoint and model configuration.
+
+## Fork behavior and upgrades
+
+See [the fork guide](fork.md) before upgrading a fork profile or preparing an SSH Host.

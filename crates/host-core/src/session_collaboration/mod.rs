@@ -9,14 +9,19 @@ use crate::{
     db::{ms_to_ts, now_ms, Database},
     sessions,
 };
+mod batches;
 mod permissions;
 mod projections;
 mod provenance;
+mod report_text;
 mod repository;
 mod settlement;
+pub(crate) use batches::{cancel_entry, queue_content};
 pub use provenance::{prepare_append, validate_replacement};
 pub use repository::{get, Message};
-pub use settlement::{begin_turn, recover, settle_turn};
+#[cfg(test)]
+use settlement::begin_turn;
+pub use settlement::{begin_delivery, recover, settle_turn};
 pub const SCHEMA: &str = include_str!("schema.sql");
 
 pub(super) fn string<'a>(input: &'a Value, key: &str, limit: usize) -> Result<&'a str> {
@@ -58,22 +63,27 @@ fn send_record(db: &Database, input: &Value, target: &str, kind: &str) -> Result
             "INVALID_ARGUMENT: cannot send a session message to itself"
         ));
     }
-    if sessions::session_mode(db, source)?.as_deref() != Some("agent")
+    if !crate::mode_runs::is_agent_execution(db, source)?
         || sessions::session_mode(db, target)?.as_deref() != Some("agent")
     {
         return Err(anyhow!(
             "PERMISSION_DENIED: session communication requires Agent mode"
         ));
     }
-    let permission_ceiling = permissions::effective_mode(db, source)?;
+    // A message sent during a ceiling-bound turn carries that turn's ceiling.
+    let permission_ceiling = crate::turn_permissions::clamp(
+        permissions::effective_mode(db, source)?,
+        crate::turn_permissions::for_call(db.conn(), source, None)?.as_deref(),
+    );
     permissions::check_target(db, target, &permission_ceiling)?;
     let pending: i64 = db.conn().query_row(
-        "SELECT COUNT(*) FROM session_collaboration_messages
-        WHERE target_session_id=?1 AND status='queued'",
+        "SELECT COUNT(DISTINCT COALESCE(b.batch_id,m.id)) FROM session_collaboration_messages m
+         LEFT JOIN completion_batch_members b ON b.receipt_id=m.id
+         WHERE m.target_session_id=?1 AND m.status='queued'",
         params![target],
         |row| row.get(0),
     )?;
-    if pending >= 8 {
+    if pending >= crate::turn_queue::MAX_QUEUED_TURNS_PER_SESSION {
         return Err(anyhow!("AGENT_BUSY: target session inbox is full"));
     }
     let at = ms_to_ts(now_ms());
@@ -90,6 +100,7 @@ fn send_record(db: &Database, input: &Value, target: &str, kind: &str) -> Result
         notify_on_completion: notify,
         turn_id: None,
         reply_to_message_id: None,
+        dispatch_id: None,
         result: None,
         error: None,
         created_at: at.clone(),
@@ -116,8 +127,10 @@ fn spawn(db: &Database, input: &Value) -> Result<Value> {
         }
         return Ok(json!({"message":existing,"sessionId":existing.target_session_id}));
     }
-    // Worker limits are read inside the transaction so the counts cannot go
-    // stale between the check and the session/link inserts below.
+    // Any further worker creation is refused below, so recursion cannot grow.
+    // How many workers may run at once is the orchestrating plugin's call: the
+    // host records who created a session and lets the plugin enforce its own
+    // configured ceiling instead of a fixed one baked in here. ADR 0237.
     let tx = db.conn().unchecked_transaction()?;
     let is_worker: bool = db.conn().query_row(
         "SELECT EXISTS(SELECT 1 FROM session_collaboration_links WHERE session_id=?1)",
@@ -126,14 +139,6 @@ fn spawn(db: &Database, input: &Value) -> Result<Value> {
     )?;
     if is_worker {
         return Err(anyhow!("PERMISSION_DENIED: workers may message existing sessions but cannot create further workers"));
-    }
-    let (parent_active,plugin_active): (i64,i64) = db.conn().query_row(
-        "SELECT COALESCE(SUM(l.created_by_session_id=?1),0),COUNT(*) FROM session_collaboration_links l
-        WHERE l.plugin_id=?2 AND (EXISTS(SELECT 1 FROM turns t WHERE t.session_id=l.session_id AND t.status='running')
-        OR EXISTS(SELECT 1 FROM session_collaboration_messages m WHERE m.target_session_id=l.session_id AND m.status IN ('queued','running')))",
-        params![source,plugin],|row|Ok((row.get(0)?,row.get(1)?)))?;
-    if parent_active >= 4 || plugin_active >= 16 {
-        return Err(anyhow!("LIMIT_EXCEEDED: active worker limit reached"));
     }
     let parent = sessions::get_session_with_options(
         db,
@@ -207,8 +212,27 @@ pub fn handle(db: &Database, method: &str, input: &Value) -> Result<Value> {
         ),
         "session.collaboration.fail" => {
             let id = string(input, "messageId", 256)?;
+            let scope = match input.get("scope") {
+                None => repository::FailureScope::Dispatch,
+                Some(Value::String(scope)) if scope == "dispatch" => {
+                    repository::FailureScope::Dispatch
+                }
+                Some(Value::String(scope)) if scope == "receipt" => {
+                    repository::FailureScope::Receipt
+                }
+                _ => return Err(anyhow!("INVALID_ARGUMENT: invalid failure scope")),
+            };
             let tx = db.conn().unchecked_transaction()?;
-            repository::fail_queued(db, id, string(input, "error", 2000)?)?;
+            repository::fail_queued(
+                db,
+                id,
+                string(input, "error", 2000)?,
+                input
+                    .get("sessionId")
+                    .map(|_| string(input, "sessionId", 256))
+                    .transpose()?,
+                scope,
+            )?;
             if let Some(message) = get(db, id)?.filter(|message| message.status == "failed") {
                 settlement::callback(db, &message)?;
             }

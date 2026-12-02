@@ -1,5 +1,5 @@
 import { createPluginExtensionOwnerBridge } from "../plugin-extension-owner-bridge";
-import { IPC, type AgentEventEnvelope, type UiMessage } from "@pi-desktop/shared";
+import { IPC, type AgentEventEnvelope, type ComputerGrantView, type UiMessage } from "@pi-desktop/shared";
 import {
   findSubagentProviderSource,
   modelConfigWithBinding,
@@ -8,11 +8,15 @@ import {
   classifySidecarCrash,
   sidecarCrashErrorCode,
 } from "@pi-desktop/agent-runtime";
+import { publishLanAgentEvent } from "../lan-webui/agent-tap";
 import {
   assertBuiltinSkillEnabled,
   loadBuiltinSkillBody,
 } from "../builtin-skills";
 import { createImageGenerationTool } from "../services/image-generation-service";
+import { createComputerUseTool } from "../computer-use/service";
+import { resolveComputerUseProvider } from "../computer-use/provider";
+import type { ComputerCursorOverlay } from "../computer-use/cursor-overlay";
 import { registerPluginDevTools } from "../plugin-dev-tools";
 import { resolveLocalFile } from "../browser-view";
 import { catalogModelConfigFor } from "../models-dev-catalog";
@@ -35,11 +39,13 @@ import { getActiveRemoteHostsBoot } from "../bootstrap/remote-hosts";
 
 export type SidecarRuntimeDependencies = {
   runtimeState: RuntimeState;
+  observeBackgroundResult?: (event: AgentEventEnvelope) => void;
   steeringReplies: Set<string>;
   logger: Logger;
   sendToRenderer: (channel: string, payload: unknown) => void;
   persistAgentEvent: (envelope: AgentEventEnvelope) => UiMessage | undefined;
   activeTurns: Map<string, string>;
+  readPluginModelContext?: (params: Record<string, unknown>) => Promise<unknown>;
   approvedExecutionIdsBySession: Map<string, string>;
   claimedExecutionSessions: Map<string, string>;
   inflightCheckpointer: InflightCheckpointer;
@@ -67,18 +73,30 @@ export type SidecarRuntimeDependencies = {
     projectPath: string | null,
   ) => Promise<LoadedSkillDocument | null>;
   activeUserSkills: (projectPath: string | undefined) => Promise<any[]>;
+  /**
+   * Load a mode-private skill for the `Skill` tool. `null` means "not a mode
+   * skill"; a stale selection (mode switched, skill disabled or moved) throws so
+   * the model cannot fall back to a same-named global skill (issue #2544 §3).
+   */
+  loadModeSkillBody?: (id: string, sessionId: string) => Promise<LoadedSkillDocument | null>;
   disabledBuiltinSkills: () => Promise<string[]>;
   pluginActiveInProject: (pluginId: string, projectPath: string | null | undefined) => boolean;
   currentNetworkProxy: () => any;
+  /** The agent's drawn cursor. Visualization only (ADR 0342 §10). */
+  computerCursorOverlay: Pick<ComputerCursorOverlay, "apply">;
+  /** Push the live computer-use grant to the renderer's indicator. */
+  publishComputerGrant: (grant: ComputerGrantView | null) => void;
 };
 
 export function createSidecarRuntime({
   runtimeState,
+  observeBackgroundResult,
   steeringReplies,
   logger,
   sendToRenderer,
   persistAgentEvent,
   activeTurns,
+  readPluginModelContext,
   approvedExecutionIdsBySession,
   claimedExecutionSessions,
   inflightCheckpointer,
@@ -98,9 +116,12 @@ export function createSidecarRuntime({
   sessionProjects,
   loadUserSkillBody,
   activeUserSkills,
+  loadModeSkillBody,
   disabledBuiltinSkills,
   pluginActiveInProject,
   currentNetworkProxy,
+  computerCursorOverlay,
+  publishComputerGrant,
 }: SidecarRuntimeDependencies): {
   emitAgentEvent: (envelope: AgentEventEnvelope) => void;
   wireSidecar: (sidecar: AgentSidecar) => void;
@@ -113,6 +134,7 @@ export function createSidecarRuntime({
     if (isStaleTerminalEvent(envelope)) return;
     runtimeState.agentHostBridge?.ingest(envelope);
     sendToRenderer(IPC.event.agentMessage, envelope);
+    publishLanAgentEvent(envelope);
   };
   const activeToolCalls = new Map<
     string,
@@ -155,6 +177,8 @@ export function createSidecarRuntime({
     errorCode: string,
   ): Promise<void> => {
     const executionId = approvedExecutionIdsBySession.get(sessionId);
+    agentExtensions.cancelPrompts(sessionId);
+    plugins.cancelSessionTools(sessionId, "Agent sidecar exited unexpectedly");
     if (runtimeState.host) {
       await runtimeState.host.call("plans.abort", { sessionId }).catch(() => undefined);
     }
@@ -179,6 +203,7 @@ export function createSidecarRuntime({
     await finishTurn(sessionId, "aborted", errorCode, {
       recoverInflight: true,
       turnId: crashedTurnId,
+      interruptionError: { code: errorCode, message: "Agent sidecar exited unexpectedly" },
     });
     if (executionId) {
       await finishApprovedExecution(
@@ -199,7 +224,9 @@ export function createSidecarRuntime({
       return;
     }
     if (method === "agent.event") {
+      if (runtimeState.sidecar !== s) return;
       const envelope = params as AgentEventEnvelope;
+      observeBackgroundResult?.(envelope);
       const event = envelope.event;
       if (event.type === "tool_start") {
         activeToolCalls.set(toolKey(envelope.sessionId, event.toolCallId), {
@@ -386,19 +413,27 @@ export function createSidecarRuntime({
     },
   });
   s.onExit(() => extensionProcesses.dispose());
+  if (readPluginModelContext) {
+    s.setPluginModelContextReader((params) => runtimeState.sidecar === s && !isQuitting()
+      ? readPluginModelContext(params) : Promise.resolve({ contributions: [], hasProviders: true }));
+  }
   // The directory a session's file tools work in: its isolated worktree
-  // (ADR 0329), resolved by host-core from its own registry, or its project.
+  // (ADR 0329), project, or host-owned scratch directory (ADR 0124).
   const sessionFileRoot = async (sessionId: string): Promise<string | null> => {
     const host = runtimeState.host;
     if (!host) return null;
     const res = await host.call<{
       session: { projectPath?: string; worktree?: unknown } | null;
-    }>("session.get", { id: sessionId });
+    }>("session.get", { id: sessionId, messageLimit: 1 });
     if (res?.session?.worktree) {
       const location = await host.call<{ path?: string }>("worktree.location", { sessionId });
       return location.path?.trim() || null;
     }
-    return res?.session?.projectPath?.trim() || null;
+    if (!res?.session) return null;
+    const projectPath = res.session.projectPath?.trim();
+    if (projectPath) return projectPath;
+    const scratch = await host.call<{ path: string }>("session.getScratchPath", { sessionId });
+    return scratch.path?.trim() || null;
   };
   s.setProjectInstructionResolver(async ({ sessionId, projectPath, path }) => {
     // The root is registered by Electron main from the host-owned session
@@ -599,6 +634,24 @@ export function createSidecarRuntime({
     // Fake-IP tolerance belongs to the network policy, not to the proxy switch.
     allowFakeIp: () => relaxedNetworkPolicyEnabled(),
   }));
+  // Granted native application control (ADR 0342, ADR 0344). The host
+  // authorises the call through `tools.execute` before this handler runs, and
+  // the loop here holds no grant of its own: it asks the host for the desktop
+  // grant and re-reads the live one on every observation.
+  s.setLocalTool("Computer", createComputerUseTool({
+    getHost: () => runtimeState.host,
+    overlay: computerCursorOverlay,
+    resolveProvider: async (binding) => {
+      if (!runtimeState.host) return null;
+      return resolveComputerUseProvider({
+        host: runtimeState.host,
+        binding,
+        resolveAuth: providerId => vendorOAuth.resolveAuth(providerId),
+      });
+    },
+    onGrant: grant => publishComputerGrant(grant),
+    log: (message, data) => logger.app("runtime", "warn", message, data),
+  }));
   s.setLocalTool("BrowserPreview", async ({ args, sessionId }) => {
     const raw = String((args as { path?: unknown })?.path ?? "").trim();
     if (!raw) {
@@ -655,10 +708,15 @@ export function createSidecarRuntime({
     const projectPath = sessionProjects.get(sessionId) ?? null;
     try {
       await assertBuiltinSkillEnabled(id, disabledBuiltinSkills);
+      // A mode-private id resolves against the session's *current* mode, so a
+      // selection made before a disable, a move or a mode switch is refused
+      // here instead of loading another document (issue #2544 §3).
+      const modeSkill = await loadModeSkillBody?.(id, sessionId);
       // Bundled skills answer first; they are not owned by any plugin. A user
       // skill is looked up next, and only then a plugin's — the ids cannot
       // collide, since a plugin skill id always carries a `<pluginId>/` prefix.
       const skill: LoadedSkillDocument =
+        modeSkill ??
         loadBuiltinSkillBody(id) ??
         (await loadUserSkillBody(id, projectPath)) ??
         plugins.loadSkillBody(id);
@@ -687,13 +745,7 @@ export function createSidecarRuntime({
   // Plugin authoring (D171): scaffold, validate and package a plugin without
   // leaving the session. Paths stay inside the open workspace.
   registerPluginDevTools(s, {
-    resolveWorkspace: async (sessionId) => {
-      try {
-        return await sessionFileRoot(sessionId);
-      } catch {
-        return null;
-      }
-    },
+    resolveWorkspace: sessionFileRoot,
     registerDevPlugin: async (path) => {
       if (!runtimeState.host) throw new Error("host unavailable");
       const loaded = await runtimeState.host.call<{ plugin?: { permissions?: string[] } }>(

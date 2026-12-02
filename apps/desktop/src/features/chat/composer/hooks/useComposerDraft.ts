@@ -42,12 +42,20 @@ import {
   paintEditorValue,
   readEditorValue,
   setEditorCaret,
+  syncTailPlaceholder,
+  tailBreakFragment,
   type ComposerFileReference,
 } from "../editor";
 import type { ComposerPrefill } from "../model";
 import { useComposerImagePreview, type ComposerImagePreviewController } from "./useComposerImagePreview";
 
 import { attachImageTokens } from "../image-attachments";
+import { detachDirectoryTokens } from "../directory-attachments";
+
+function restoreDraftAttachments(text: string, references: ComposerFileReference[]) {
+  const draft = detachDirectoryTokens(text, references);
+  return attachImageTokens(draft.text, draft.references, nextChipToken);
+}
 
 type ComposerSession = { id: string };
 
@@ -63,7 +71,7 @@ export type ComposerDraftController = {
   cursor: number;
   setCursor: Dispatch<SetStateAction<number>>;
   composing: boolean;
-  setComposing: Dispatch<SetStateAction<boolean>>;
+  setComposing: (next: boolean) => void;
   inputFocused: boolean;
   setInputFocused: Dispatch<SetStateAction<boolean>>;
   placeholderIndex: number;
@@ -75,12 +83,13 @@ export type ComposerDraftController = {
   referenceByTokenRef: { current: Map<string, ComposerFileReference> };
   removeChipByTokenRef: { current: (token: string) => void };
   updateCursor: (next: number) => void;
-  handleInput: (source: string, caret: number) => string;
+  handleInput: (source: string, caret: number, composing?: boolean) => string;
   readLiveDraft: () => string;
   persistDraft: (key?: string) => void;
   paintCurrentDraft: (element: HTMLElement, nextValue: string) => void;
   commitEditorDom: () => void;
   insertNewlineInEditor: () => void;
+  removeDirectoryReference: (id: string) => void;
   /** Set the draft; `focus` false leaves focus where it is (plugin writes). */
   applyEditorDraft: (
     nextText: string,
@@ -142,7 +151,7 @@ export function useComposerDraft({
     const references = (initialDraft?.fileReferences ?? []).map((fileReference) =>
       createFileReferenceFromSnapshot(fileReference, referenceSessionId),
     );
-    return attachImageTokens(initialDraft?.text ?? "", references, nextChipToken);
+    return restoreDraftAttachments(initialDraft?.text ?? "", references);
   });
   const [value, setValue] = useState(initialDraftState.text);
   const [fileReferences, setFileReferences] = useState<ComposerFileReference[]>(
@@ -153,7 +162,7 @@ export function useComposerDraft({
   // cursor so autocomplete trigger detection stays quiet.
   const updateCursor = (next: number) =>
     setCursor((current) => (current === next ? current : next));
-  const [composing, setComposing] = useState(false);
+  const [composing, setComposingState] = useState(false);
   const [inputFocused, setInputFocused] = useState(false);
   const [placeholderIndex, setPlaceholderIndex] = useState(0);
   const ref = useRef<HTMLDivElement>(null);
@@ -173,6 +182,13 @@ export function useComposerDraft({
 
   const valueRef = useRef(value);
   valueRef.current = value;
+  const compositionRef = useRef<{ draftKey: string; empty: boolean } | null>(null);
+  const setComposing = (next: boolean) => {
+    if (next) {
+      compositionRef.current = { draftKey: draftKeyRef.current, empty: valueRef.current === "" };
+    }
+    setComposingState(next);
+  };
   const fileReferencesRef = useRef(fileReferences);
   fileReferencesRef.current = fileReferences;
 
@@ -181,6 +197,7 @@ export function useComposerDraft({
     const current = valueRef.current;
     const next = typeof action === "function" ? action(current) : action;
     if (next !== current) {
+      compositionRef.current = null;
       markComposerDraftEdited(draftKeyRef.current);
       valueRef.current = next;
     }
@@ -279,7 +296,7 @@ export function useComposerDraft({
       nextValue,
       referenceByTokenRef.current,
       (reference) =>
-        t(isPluginMark(reference) ? "chat.removePluginMark" : "chat.removeFileReference", {
+        t(isPluginMark(reference) || reference.kind === "skill" ? "chat.removePluginMark" : "chat.removeFileReference", {
           name: reference.name,
         }),
       (token) => removeChipByTokenRef.current(token),
@@ -289,6 +306,14 @@ export function useComposerDraft({
     );
     editorValueRef.current = nextValue;
   };
+
+  // An empty last line needs a break of its own: Chromium drops the draft's last
+  // break, so the line would collapse onto the line above. The placeholder holds
+  // no text, and every read and caret path counts it as zero characters.
+  useLayoutEffect(() => {
+    const element = ref.current;
+    if (element) syncTailPlaceholder(element);
+  }, [value]);
 
   useLayoutEffect(() => {
     const element = ref.current;
@@ -339,11 +364,18 @@ export function useComposerDraft({
   removeChipByTokenRef.current = removeChipByToken;
 
   /** Commit a native contenteditable input while preserving IME correction. */
-  const handleInput = (source: string, caret: number): string => {
+  const handleInput = (source: string, caret: number, composingInput = false): string => {
+    if (composingInput && compositionRef.current?.draftKey !== draftKeyRef.current) {
+      compositionRef.current = { draftKey: draftKeyRef.current, empty: valueRef.current === "" };
+    }
+    // Pre-edit updates already change valueRef; retain whether this composition began empty.
+    const startedEmpty =
+      compositionRef.current?.draftKey === draftKeyRef.current && compositionRef.current.empty;
     const nextValue =
-      valueRef.current === ""
+      !composingInput && (valueRef.current === "" || startedEmpty)
         ? rewriteIdeographicCommaTrigger(source)
         : source;
+    if (!composingInput) compositionRef.current = null;
     markComposerDraftEdited(draftKeyRef.current);
     invalidateComposerTransforms();
     if (nextValue === source) {
@@ -366,6 +398,7 @@ export function useComposerDraft({
     if (!element) return;
     const nextValue = readEditorValue(element);
     const { start } = editorSelectionRange(element);
+    compositionRef.current = null;
     markComposerDraftEdited(draftKeyRef.current);
     invalidateComposerTransforms();
     editorValueRef.current = nextValue;
@@ -375,7 +408,11 @@ export function useComposerDraft({
     updateCursor(start);
   };
 
-  /** Enter inserts a bare newline text node so the draft round-trips. */
+  /**
+   * End-of-draft break. One native edit adds the real break together with the
+   * layout placeholder, so undo and redo take the new line and its caret at once;
+   * Chromium's own break would add a second, layout-only newline here.
+   */
   const insertNewlineInEditor = () => {
     const element = ref.current;
     if (!element) return;
@@ -383,20 +420,24 @@ export function useComposerDraft({
     if (!selection || selection.rangeCount === 0) return;
     const range = selection.getRangeAt(0);
     if (!element.contains(range.startContainer) || !element.contains(range.endContainer)) return;
+    const { start } = editorSelectionRange(element);
+    if (document.execCommand("insertHTML", false, tailBreakFragment())) {
+      commitEditorDom();
+      // The edit leaves the caret after the placeholder; the draft end is before
+      // it, on the empty line the placeholder lays out.
+      setEditorCaret(element, readEditorValue(element).length);
+      return;
+    }
     range.deleteContents();
-    const node = document.createTextNode("\n");
-    range.insertNode(node);
-    const after = document.createRange();
-    after.setStart(node, 1);
-    after.collapse(true);
-    selection.removeAllRanges();
-    selection.addRange(after);
+    range.insertNode(document.createTextNode("\n"));
+    setEditorCaret(element, start + 1);
     commitEditorDom();
   };
 
   useEffect(() => {
     const previousKey = draftKeyRef.current;
     if (previousKey !== draftKey) {
+      compositionRef.current = null;
       invalidateComposerTransforms();
       persistDraft(previousKey);
       if (previousKey === HOME_DRAFT_KEY) flushScheduledHomeDraftAdopt(draftKey);
@@ -405,7 +446,7 @@ export function useComposerDraft({
       const nextReferences = (nextDraft?.fileReferences ?? []).map((fileReference) =>
         createFileReferenceFromSnapshot(fileReference, referenceSessionId),
       );
-      const nextDraftState = attachImageTokens(nextDraft?.text ?? "", nextReferences, nextChipToken);
+      const nextDraftState = restoreDraftAttachments(nextDraft?.text ?? "", nextReferences);
       setValue(nextDraftState.text);
       setFileReferences(nextDraftState.references);
       setCursor(nextDraftState.text.length);
@@ -472,13 +513,15 @@ export function useComposerDraft({
     // A remount restores this workspace's draft; only a real workspace change
     // invalidates its relative file references.
     if (previousWorkspacePathRef.current === workspacePath) return;
+    compositionRef.current = null;
     previousWorkspacePathRef.current = workspacePath;
     const current = fileReferencesRef.current;
-    // Plugin marks carry their text, not a workspace path, and a session
-    // reference names a conversation rather than a file in this project.
+    // Only workspace-relative file references belong to the previous project.
     const survives = (fileReference: ComposerFileReference) =>
       Boolean(fileReference.plugin) ||
       fileReference.kind === "session" ||
+      fileReference.kind === "agent" ||
+      fileReference.kind === "skill" ||
       isPersistedScratchReference(fileReference.path);
     const kept = current.filter(survives);
     if (kept.length === current.length) return;
@@ -515,11 +558,12 @@ export function useComposerDraft({
 
   useEffect(() => {
     if (!composerPrefill || composerPrefill.sessionId !== activeSessionId) return;
+    compositionRef.current = null;
     markComposerDraftEdited(draftKeyForSession(composerPrefill.sessionId));
     const prefilledReferences = composerPrefill.fileReferences.map((fileReference) =>
       createFileReferenceFromSnapshot(fileReference, composerPrefill.sessionId),
     );
-    const prefilled = attachImageTokens(composerPrefill.text, prefilledReferences, nextChipToken);
+    const prefilled = restoreDraftAttachments(composerPrefill.text, prefilledReferences);
     setValue(prefilled.text);
     setFileReferences((current) => [
       ...current.filter(
@@ -538,6 +582,7 @@ export function useComposerDraft({
 
   useEffect(() => {
     if (!prefill?.text) return;
+    compositionRef.current = null;
     markComposerDraftEdited(draftKeyRef.current);
     setValue(prefill.text);
     setFileReferences([]);
@@ -555,7 +600,8 @@ export function useComposerDraft({
     caret: number,
     focus = true,
   ) => {
-    const entered = attachImageTokens(nextText, nextReferences, nextChipToken);
+    compositionRef.current = null;
+    const entered = restoreDraftAttachments(nextText, nextReferences);
     nextText = entered.text;
     nextReferences = entered.references;
     markComposerDraftEdited(draftKeyRef.current);
@@ -683,7 +729,7 @@ export function useComposerDraft({
     const restoredReferences = snapshot.fileReferences.map((fileReference) =>
       createFileReferenceFromSnapshot(fileReference, sessionId),
     );
-    const restored = attachImageTokens(snapshot.text, restoredReferences, nextChipToken);
+    const restored = restoreDraftAttachments(snapshot.text, restoredReferences);
     setValue(restored.text);
     setFileReferences((current) => [
       ...current.filter((fileReference) => fileReference.sessionId !== sessionId),
@@ -737,6 +783,8 @@ export function useComposerDraft({
     paintCurrentDraft,
     commitEditorDom,
     insertNewlineInEditor,
+    removeDirectoryReference: (id) => setDraftFileReferences((current) =>
+      current.filter((reference) => reference.id !== id || reference.kind !== "directory")),
     applyEditorDraft,
     snapshotReferences,
     draftSnapshot,

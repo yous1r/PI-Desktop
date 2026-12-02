@@ -1,4 +1,5 @@
-import type { TerminalTargetContext } from "@pi-desktop/shared";
+// Type-only: this module stays a dependency-free leaf that tests load alone.
+import type { PluginViewPlacement, TerminalTargetContext } from "@pi-desktop/shared";
 
 export type WorkPanelTabKind =
   | "new"
@@ -187,6 +188,18 @@ export function browserPluginTab(location?: string): WorkPanelTab {
   return { ...base, id: `${base.id}:${Date.now().toString(36)}-${++newWorkPanelTabSequence}`, location: target, label: browserTabLabel(target) };
 }
 
+/**
+ * The tab a launcher pick opens. Tools reuse their open tab, except the
+ * browser: each page lives in its own tab (#1086), so picking Browser while one
+ * is open starts another blank page instead of focusing the existing one.
+ */
+export function launcherWorkPanelTab(tabs: WorkPanelTab[], tab: WorkPanelTab): WorkPanelTab {
+  const browserResource = `${BROWSER_PLUGIN_TAB.pluginId}/${BROWSER_PLUGIN_TAB.viewId}`;
+  if (tab.kind !== "plugin" || tab.resource !== browserResource) return tab;
+  if (!tabs.some((item) => item.id === tab.id)) return tab;
+  return { ...tab, id: `${tab.id}:${Date.now().toString(36)}-${++newWorkPanelTabSequence}` };
+}
+
 export function browserPluginTabForReveal(
   tabs: WorkPanelTab[],
   activeTabId: string | null,
@@ -234,13 +247,20 @@ export function fileManagerPluginTab(location: string): WorkPanelTab {
 /** The identity of one plugin-contributed view, as tabs and manifests key it. */
 export type PluginViewRef = { pluginId: string; viewId: string };
 
-/** Whether that view is currently launchable in the work panel. */
+/**
+ * Whether that view is currently launchable in the work panel. A sidebar page
+ * is never a dock target, even when a plugin update moved a view there (the
+ * same rule as `workPanelViews` in `@pi-desktop/shared`).
+ */
 export function hasPluginView(
-  views: readonly PluginViewRef[],
+  views: readonly (PluginViewRef & { placement?: PluginViewPlacement })[],
   target: PluginViewRef,
 ): boolean {
   return views.some(
-    (view) => view.pluginId === target.pluginId && view.viewId === target.viewId,
+    (view) =>
+      view.placement !== "sidebar" &&
+      view.pluginId === target.pluginId &&
+      view.viewId === target.viewId,
   );
 }
 
@@ -253,7 +273,7 @@ export function hasPluginView(
  */
 export function preferredFileWorkPanelTab(
   path: string,
-  pluginViews: readonly PluginViewRef[],
+  pluginViews: readonly (PluginViewRef & { placement?: PluginViewPlacement })[],
 ): WorkPanelTab {
   return hasPluginView(pluginViews, FILE_MANAGER_PLUGIN_TAB)
     ? fileManagerPluginTab(path)

@@ -45,6 +45,7 @@ export const PERMISSION_RISK: Record<string, RiskTier> = {
   "fs.write.workspace": "high",
   "fs.delete.workspace": "high",
   "agent.prompt.inject": "high",
+  "agent.modelContext": "high",
   "agent.tool.register": "high",
   "agent.complete": "high",
   "agent.extension": "high",
@@ -59,6 +60,11 @@ export const PERMISSION_RISK: Record<string, RiskTier> = {
   "session.autoTitle": "high",
   "session.import": "high",
   "session.delete.own": "high",
+  // The `.all` family reaches the user's own conversations, so every verb sits
+  // at the top tier the matrix gives the imported-only delete (ADR 0339).
+  "session.read.all": "high",
+  "session.update.all": "high",
+  "session.delete.all": "high",
   "browser.cdp": "high",
   // Reading is a tier below writing because what makes a read dangerous is
   // where the data can go, and outbound requests are declared separately.
@@ -72,6 +78,7 @@ export const PERMISSION_RISK: Record<string, RiskTier> = {
   "mcp.server.remote": "high",
   "background.service": "medium",
   "session.read.own": "medium",
+  "session.observe": "medium",
   "session.update.own": "medium",
   "composer.transform": "medium",
   // Writes user-facing text into a draft the user may send, but only when the
@@ -90,6 +97,7 @@ export const PERMISSION_RISK: Record<string, RiskTier> = {
   "bus.subscribe": "medium",
   "ui.panel": "low",
   "ui.view": "low",
+  "ui.contextCards": "low",
   "ui.theme": "low",
   "ui.settings": "low",
   "ui.window.appearance": "low",

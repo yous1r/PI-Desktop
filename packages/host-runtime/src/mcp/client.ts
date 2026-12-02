@@ -1,4 +1,5 @@
 import { createHttpTransport } from "./http-transport.js";
+import { createHttpTransportWithLegacyFallback } from "./legacy-sse.js";
 import { createMcpTlsFetch, type McpTlsTunnel } from "./tls.js";
 import { MCP_PROTOCOL_VERSION, mcpError, type McpError, type JsonRpcMessage, type McpTransport, type McpTransportHandlers } from "./transport.js";
 export { MCP_PROTOCOL_VERSION, type JsonRpcMessage, type McpTransport, type McpTransportHandlers } from "./transport.js";
@@ -432,18 +433,17 @@ export class McpServerClient {
         handlers,
       );
     }
-    return createHttpTransport(
-      {
-        url: String(this.opts.server.url ?? ""),
-        headers: this.opts.values,
-        timeoutMs,
-        fetchImpl: this.opts.caCertificate
-          ? createMcpTlsFetch(this.opts.caCertificate, String(this.opts.server.url ?? ""), this.opts.tlsTunnel)
-          : this.opts.fetchImpl,
-        assertUrlAllowed: this.opts.assertUrlAllowed,
-      },
-      handlers,
-    );
+    const url = String(this.opts.server.url ?? "");
+    const httpOptions = {
+      url,
+      headers: this.opts.values,
+      timeoutMs,
+      fetchImpl: this.opts.caCertificate
+        ? createMcpTlsFetch(this.opts.caCertificate, url, this.opts.tlsTunnel)
+        : this.opts.fetchImpl ?? globalThis.fetch,
+      assertUrlAllowed: this.opts.assertUrlAllowed,
+    };
+    return createHttpTransportWithLegacyFallback(httpOptions, handlers, createHttpTransport(httpOptions, handlers));
   }
 
   /**

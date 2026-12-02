@@ -24,7 +24,7 @@ export type McpTransportHandlers = {
   onClose: (reason: string) => void;
 };
 
-export type McpError = Error & { code?: string };
+export type McpError = Error & { code?: string; status?: number };
 
 export function mcpError(code: string, message: string): McpError {
   const error = new Error(message) as McpError;

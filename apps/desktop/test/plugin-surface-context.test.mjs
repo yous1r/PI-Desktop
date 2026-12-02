@@ -6,7 +6,7 @@ register(new URL("./helpers/plugin-surface-electron-hook.mjs", import.meta.url))
 const { PluginViewHost } = await import("../electron/main/plugin-view-host.ts");
 const { pages } = await import("./helpers/plugin-surface-electron.mjs");
 const context = (id, generation = 1) => ({ workspaceId:id, projectId:id, authority:{kind:"remote",hostKey:"host"}, roots:[{path:`/work/${id}`,name:id,primary:true}], platform:"linux", connectionState:"connected", generation });
-const request = (id, sessionId = id, generation = 1) => ({pluginId:"test.plugin",viewId:"files",htmlPath:"C:/fixtures/view.html",locale:"en",theme:"light",context:context(id,generation),sessionId});
+const request = (id, sessionId = id, generation = 1) => ({pluginId:"test.plugin",viewId:"files",htmlPath:"C:/fixtures/view.html",locale:"en",theme:"light",owner:{context:context(id,generation),sessionId}});
 test("retained workspace views keep session ownership and late hide/close cannot affect another surface", async () => {
   const host = new PluginViewHost();
   const contents = Object.assign(new EventEmitter(), {isDestroyed:()=>false,getZoomFactor:()=>1});
@@ -41,7 +41,7 @@ test("retained workspace views keep session ownership and late hide/close cannot
 });
 test("legacy desktop views retain the public view key", async () => {
   const host = new PluginViewHost();
-  const input = request("desktop"); delete input.context;
+  const input = request("desktop"); delete input.owner;
   const id = host.open(input);
   assert.equal(host.has("test.plugin","files"),true);
   assert.equal(host.open({...input,sessionId:"other"}),id);

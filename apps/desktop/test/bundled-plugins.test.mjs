@@ -1,8 +1,8 @@
 import { readStoreSourceSync } from "./helpers/source-contracts.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { relative, resolve } from "node:path";
 import test from "node:test";
 
 /**
@@ -10,8 +10,8 @@ import test from "node:test";
  *
  * The point of shipping a panel surface as a plugin rather than host code is
  * that it proves the public contribution channel is sufficient. The file view
- * is now a vendored third-party plugin — the artifact the marketplace also
- * publishes — so these assertions guard both halves of that claim: it must be
+ * is a vendored third-party plugin, so these assertions guard two properties:
+ * it must be
  * an ordinary plugin any third party could have written, and the copy in this
  * repository must stay traceable to the release it came from.
  */
@@ -28,6 +28,8 @@ const packageJson = JSON.parse(read("package.json"));
 
 test("the file view ships as an ordinary plugin, not a privileged one", () => {
   assert.equal(manifest.id, "pi.file-manager");
+  assert.equal(manifest.main, "desktop.js");
+  assert.deepEqual(manifest.execution, { main: "desktop", workspaceMain: "main.js" });
   assert.deepEqual(manifest.contributes.views.map((v) => v.id), ["manager"]);
   // Exactly the permissions a third party would have to declare for the same
   // capability — nothing host-only.
@@ -61,51 +63,39 @@ test("the file view is a sandboxed page over the public bridge", () => {
   assert.match(view, /meta name="pi-plugin-chrome" content="v2"/);
 });
 
-test("the file manager search panel remains readable in both themes", () => {
-  assert.match(
-    viewBundle,
-    /\.cm-editor \.cm-panel\.cm-search \.cm-textfield\{[^}]*background:var\(--surface\);color:var\(--fg\);caret-color:var\(--fg\)/,
-  );
-  assert.match(
-    viewBundle,
-    /\.cm-editor \.cm-panel\.cm-search \.cm-button\{[^}]*background:var\(--surface-hover\);color:var\(--fg\)/,
-  );
+test("the shipped view includes directory locations, Git, and both drag destinations", () => {
+  for (const feature of [
+    "errIsDirectory", "expectedRoot", "fm.git.history", "fm.git.syncAction", "fm.git.batch",
+    "startComposerFileDrag", "copyMove", "application/x-pi-file-manager-tree-move", "composerFileLines",
+  ]) {
+    assert.ok(viewBundle.includes(feature), `missing from shipped view: ${feature}`);
+  }
 });
 
-test("the vendored copy stays traceable to its upstream release", () => {
+test("the file manager search panel remains readable in both themes", () => {
+  const fields = viewBundle.match(/\.cm-editor \.cm-panel:is\(\.cm-search,\s*\.cm-dialog\) \.cm-textfield\{([^}]+)\}/)?.[1];
+  const buttons = viewBundle.match(/\.cm-editor \.cm-panel:is\(\.cm-search,\s*\.cm-dialog\) \.cm-button\{([^}]+)\}/)?.[1];
+  assert.ok(fields?.includes("background:var(--surface)"));
+  assert.ok(fields?.includes("color:var(--fg)"));
+  assert.ok(fields?.includes("caret-color:var(--fg)"));
+  assert.ok(buttons?.includes("background:var(--surface-hover)"));
+  assert.ok(buttons?.includes("color:var(--fg)"));
+});
+
+test("the vendored copy stays traceable to its pinned upstream commit and Desktop patches", () => {
   assert.match(upstream, /github\.com\/Tioit-Wang\/pi-desktop-plugin-file-manager/);
-  assert.match(upstream, /92ccff9b7c1102d1664915c44ae1e5f3bb5c56a6/);
-  assert.match(upstream, /f47ce21fab3c59f3f4b94d30f3e3a0c8124447e1/);
-  // The bundled hotfix is intentionally newer than its upstream base while
-  // remaining below the next stable upstream release.
-  const tag = upstream.match(/`v(\d+\.\d+\.\d+)`/);
-  assert.ok(tag, "UPSTREAM.md must name the vendored base tag");
-  assert.equal(tag[1], "0.9.0");
-  assert.equal(manifest.version, "0.9.1-pi.2");
-  assert.deepEqual(manifest.execution,{main:"desktop",workspaceMain:"main.js"});
-  assert.match(upstream, /Not published; no marketplace artifact/);
-  // Every upstream or locally rebuilt file hashes to a recorded value, so a
-  // silent edit cannot pass as the released artifact or documented patch.
-  for (const file of [
-    "desktop.js",
-    "main.js",
-    "remote-workspace.js",
-    "README.md",
-    "CHANGELOG.md",
-    "views/index.html",
-    "views/assets/index.js",
-    "views/assets/pdfjs-LICENSES.txt",
-    "manifest.json",
-    "LICENSE",
-    "package.json",
-  ]) {
-    const hash = createHash("sha256")
-      .update(readFileSync(resolve(`${FILE_MANAGER}/${file}`)))
-      .digest("hex");
-    assert.ok(
-      upstream.includes(hash),
-      `expected UPSTREAM.md to record the ${file} checksum`,
-    );
+  assert.match(upstream, /Source commit \| `6466e52bfd329ba961e81d2537753522ce664fb7`/);
+  assert.match(upstream, /Bundled version \| `0\.13\.0`/);
+  assert.equal(manifest.version, "0.13.0");
+  const fileNames = readdirSync(resolve(FILE_MANAGER), { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name !== "UPSTREAM.md")
+    .map((entry) => relative(resolve(FILE_MANAGER), resolve(entry.parentPath, entry.name)).replaceAll("\\", "/"));
+  const records = new Map([...upstream.matchAll(/^\| `([^`]+)` \| (\d+) \| `([a-f0-9]{64})` \|$/gm)]
+    .map(([, file, bytes, hash]) => [file, { bytes: Number(bytes), hash }]));
+  assert.deepEqual([...records.keys()].sort(), fileNames.sort());
+  for (const [file, record] of records) {
+    const bytes = readFileSync(resolve(FILE_MANAGER, file));
+    assert.deepEqual(record, { bytes: bytes.length, hash: createHash("sha256").update(bytes).digest("hex") }, file);
   }
 });
 
@@ -118,7 +108,6 @@ test("the host no longer bundles the old Files plugin", () => {
 test("the host no longer offers Files or Browser as built-in tools", () => {
   assert.doesNotMatch(panelSource, /const HEADER_TOOLS/);
   assert.doesNotMatch(panelSource, /kind: "browser"/);
-  assert.doesNotMatch(panelSource, /kind: "terminal"/);
   // Review and file remain artifact/resource surfaces the conversation opens.
   assert.match(panelSource, /activeTab\?\.kind === "file"/);
   assert.match(panelSource, /activeTab\?\.kind === "review"/);

@@ -66,6 +66,7 @@ async function fixture(t, { enabled = true, failLoad = false, market = false, be
     "../plugin-runtime": { readDevPluginDeclaration: () => ({ manifest, permissions: [], fs: {} }), widenedFsScope: () => [] },
     "../plugin-view-host": {},
     "../plugin-renderer-extension": {},
+    "../plugin-context-cards": { invalidateContextCardScope() {} },
   };
   const module = { exports: {} };
   new Function("require", "exports", "module", outputText)((id) => {

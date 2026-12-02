@@ -182,7 +182,9 @@ Developer mode can load a local path directly, without copying it into `installe
 ```
 
 ### Field constraints
-- `schemaVersion` is required and must be `1`; the Rust host (`crates/host-core/src/plugins.rs`) rejects manifests without it
+- `schemaVersion` is required; the current format is `1`. The Rust host
+  (`crates/host-core/src/plugins/manifest.rs`) rejects a missing field but does
+  not currently compare its value with `1` (manifest spec §7).
 - `id` is globally unique; reverse-domain naming is recommended
 - `version` follows semver
 - `permissions` must be declared explicitly
@@ -291,8 +293,12 @@ index is in the [development guide](../../plugin-development.md#13-complete-sdk-
 - `pi.ui.requestNotificationPermission()`
 - `pi.ui.showNativeNotification({ title, body? })`
 
-### Workspace (requires permission)
+### Workspace metadata and scoped files
+
+Metadata reads need no permission; file operations require their declared grants.
+
 - `pi.workspace.get()`
+- `pi.projects.list()` — read-only durable project metadata, including ungrouped rows
 - `pi.fs.readText(path)`
 - `pi.fs.openDefault(path)` // open the selected file with the OS-associated app
 - `pi.fs.openInBrowser(path)` // open an HTML file in the work-panel Browser
@@ -407,8 +413,11 @@ The global command palette supports:
 
 - Searching plugin commands
 - Keyword triggers
-- Recently used
-- Grouping by category
+- Case-insensitive substring matching over title, category, and keywords
+
+Commands are merged into global search's Commands section. There is no
+command-specific recently-used ranking, and category participates in matching
+without grouping the display. See [09-plugin-command-palette.md](09-plugin-command-palette.md).
 
 Interaction flow:
 
@@ -457,7 +466,7 @@ Hooks:
 - `onUnload`
 - `onUninstall`
 
-**Implemented today:** the runtime (`apps/desktop/electron/main/plugin-runtime.ts`) invokes `onLoad` (when a plugin is loaded on load/enable) and `onUnload` (in the plugin process, before it is stopped, 5s budget); unloading tears down the plugin's registered commands and tools. The other hooks are declared in the API but not yet fired.
+**Implemented today:** the runtime (`apps/desktop/electron/main/plugin-runtime.ts`) invokes `onLoad` (when a plugin is loaded on load/enable) and `onUnload` (in the plugin process, before it is stopped, 5s budget); unloading tears down the plugin's registered commands and tools. The other hooks are historical plans, absent from the public `PluginModule` type and not fired.
 
 **Planned:** once the full lifecycle lands, hooks fire in this order: install → enable → load → (running) → unload → disable → uninstall. See [05-plugin-lifecycle.md](05-plugin-lifecycle.md) for the detailed sequence.
 
@@ -525,10 +534,17 @@ Rules the control encodes:
 - Enablement and project scope are checked before and after recovery. Removing
   a server or disposing the runtime discards its remembered names; an obsolete
   in-flight handshake cannot restore them. Concurrent calls share a handshake.
-- A failed recovery reports `UNAVAILABLE` and retains the existing failed-server
-  policy (edit or Test connection to retry), rather than repeatedly connecting
-  on each call. Removed tools return `TOOL_NOT_FOUND`. Recovery never replays a
-  failed `tools/call`, which may already have performed a mutation.
+- A failed recovery reports `UNAVAILABLE`. Session assembly does not repeatedly
+  dial the failed server, but a later explicit tool call retries the handshake
+  and can recover without an edit or Test connection. Removed tools return
+  `TOOL_NOT_FOUND`. Recovery never replays a failed `tools/call`, which may
+  already have performed a mutation.
+- Test connection uses the requested settings project, or the currently open
+  project when no project is supplied. It retries that workspace and clears the
+  same server's other idle failed workspace connections, so a successful test
+  cannot leave later project sessions stuck on an earlier failure. Healthy
+  connections in other projects, active tool calls, and ongoing handshakes are
+  preserved. The returned test status describes the tested workspace.
 
 - Streamable HTTP `202 Accepted` acknowledgements for notifications and client
   responses are not JSON-RPC replies. Any acknowledgement body is discarded,
@@ -540,6 +556,16 @@ Rules the control encodes:
   `tools/list` page completes on its reply instead of on the end of the stream.
   The request budget still bounds the exchange: a server that never replies
   still times out, and a stream left open past its request is aborted.
+- An `http` server that still speaks the 2024-11-05 HTTP+SSE transport rejects
+  the streamable initialize POST. When that POST fails with `400`, `404`, or
+  `405`, the client follows the MCP backwards-compatibility path: it opens
+  `GET <url>` as an event stream, waits for the `endpoint` event, and then
+  POSTs every message to that endpoint while replies arrive on the stream. The
+  endpoint must share the configured URL's origin because it receives the
+  configured headers. Other statuses, including `401`, never fall back. A
+  server that opens no event stream keeps the original streamable HTTP error.
+  The transport chosen by initialize is fixed for the session; closing the
+  client aborts the stream, and a stream that ends closes the session.
 - The MCP row shows “Authorization required” only when runtime status explicitly
   reports `authRequired`. Missing credentials, an untested connection, and
   non-authentication failures do not imply OAuth is required. A stored OAuth
@@ -676,14 +702,14 @@ Example plugin in the repo:
 
 - `examples/plugins/hello`
 
-## Workspace execution amendment (ADR 0340)
+## Workspace execution amendment (ADR 0349)
 
-[Workspace execution](18-workspace-execution.md) is the implemented candidate
+[Workspace execution](20-workspace-execution.md) is the implemented candidate
 contract for optional backend placement, captured workspace/session ownership,
 SDK processes/terminals, MCP placement, resources and disconnect behavior.
 It amends Desktop-only backend assumptions in this document. Omitted execution
 metadata retains legacy behavior. Model/device/renderer integrations and local
 Agent persistence remain on Desktop; native remote execution requires separate
 Host/package consent and is not an OS sandbox. See
-[ADR 0340](../../adr/0340-workspace-plugin-execution.md) for the decision and
-spec 18 for migration, limits and release acceptance requirements.
+[ADR 0349](../../adr/0349-workspace-plugin-execution.md) for the decision and
+spec 20 for migration, limits and release acceptance requirements.

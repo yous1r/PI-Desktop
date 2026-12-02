@@ -163,6 +163,34 @@ test("the bundled models.dev OpenAI record supplies the selected model limits", 
   assert.equal(config.maxTokens, 128_000);
 });
 
+test("GPT-6.2 Sol and Astra launch with bundled limits, prices and Pi transport capabilities", async () => {
+  const catalogPath = fileURLToPath(new URL("../resources/models.dev/api.json", import.meta.url));
+  const catalog = new ModelsDevCatalog({ catalogPath });
+  assert.equal(await catalog.ensureLoaded(), true);
+  const rows = [
+    ["openai", "https://api.openai.com/v1", "openai-responses"],
+    ["openai-codex", "https://chatgpt.com/backend-api", "openai-codex-responses"],
+  ];
+  for (const [modelId, input, output] of [["gpt-6.2-sol", 2, 10], ["gpt-6.2-astra", 8, 40]]) {
+    for (const [vendorKey, baseUrl, api] of rows) {
+      const target = { providerId: "account", vendorKey, modelId, baseUrl, apiStyle: resolveApiStyle(api) };
+      const config = catalog.modelConfigFor(target);
+      assert.equal(config.source, "models.dev", `${vendorKey}/${modelId}`);
+      assert.equal(config.contextWindow, 1_050_000);
+      assert.equal(config.maxTokens, 128_000);
+      assert.equal(config.cost.input, input);
+      assert.equal(config.cost.output, output);
+      assert.ok(config.supportedThinkingLevels.includes("max"));
+      assert.deepEqual(config.transcriptBinding, { modelId, api, baseUrl });
+      const wire = buildProviderModel({ ...target, id: "account", name: "Fixture", apiKey: "", authKind: "none",
+        supportsReasoning: true, supportedThinkingLevels: ["low"], modelConfig: config });
+      assert.equal(wire.id, modelId);
+      assert.equal(wire.compat.supportsMidConvoSystemMessages, true, `${vendorKey}/${modelId}`);
+      assert.equal(wire.compat.supportsToolSearch, true, `${vendorKey}/${modelId}`);
+    }
+  }
+});
+
 test("explicit account limits stay pinned over a later models.dev value", async (t) => {
   const catalog = await loadFixtureCatalog(t, {
     openai: {
@@ -879,6 +907,31 @@ test("an unanchored relay stays generic when owner aliases disagree on capacity"
     baseUrl: "https://relay.example/v1",
     modelId: "MiniMax-M2.7",
   }), undefined, "conflicting owner limits must not be chosen by catalog order");
+});
+
+test("retired Sonnet 4.5 metadata remains available only as an exact relay fallback", async () => {
+  const catalogPath = fileURLToPath(new URL("../resources/models.dev/api.json", import.meta.url));
+  let snapshot = catalogFixture;
+  const catalog = new ModelsDevCatalog({ catalogPath, fetchImpl: async () => responseFor(snapshot) });
+  assert.equal(await catalog.ensureLoaded(), true);
+  assert.equal(await catalog.refresh(), true);
+
+  const relay = { vendorKey: "custom", baseUrl: "https://relay.example/v1" };
+  const modelId = "claude-sonnet-4-5";
+  for (const id of [modelId, "claude-sonnet-4-5-20250929"]) {
+    const config = catalog.modelConfigFor({ ...relay, modelId: id });
+    assert.equal(config.contextWindow, 200_000);
+    assert.equal(config.maxTokens, 64_000);
+    assert.equal(config.toolCall, true);
+    assert.equal(config.baseUrl, relay.baseUrl);
+  }
+  assert.equal(catalog.findModel({ ...relay, modelId })?.cost, undefined);
+  assert.equal(catalog.findModel({ ...relay, modelId: `${modelId}-thinking` }), undefined);
+  assert.equal(catalog.findModel({ ...relay, baseUrl: "https://api.anthropic.com", modelId }), undefined);
+
+  snapshot = { anthropic: { models: { [modelId]: { id: modelId, limit: { context: 123_456 } } } } };
+  assert.equal(await catalog.refresh(), true);
+  assert.equal(catalog.findModel({ ...relay, modelId })?.limit.context, 123_456);
 });
 
 test("unique leaf enrichment coexists with exact-id borrowing and unknown misses", async (t) => {
@@ -2120,4 +2173,27 @@ test("a canonical translation never displaces an id that already resolves", asyn
     vendorKey: "custom", baseUrl: "https://relay.example/v1", modelId: "gemini-3-flash",
   });
   assert.equal(match?.modelId, "gemini-3-flash", "the served id keeps its own record");
+});
+
+
+test("Anthropic cache TTL survives default and explicit official routes but not proxies", async (t) => {
+  const catalog = await loadFixtureCatalog(t, catalogFixture);
+  const modelId = "claude-sonnet-4-6";
+  const vendorKey = "anthropic";
+  const apiStyle = "anthropic_messages";
+  const ttl = { short: 300, long: 3600 };
+  for (const [baseUrl, expected] of [
+    [undefined, ttl],
+    ["", ttl],
+    ["  ", ttl],
+    ["https://api.anthropic.com/v1", ttl],
+    ["https://proxy.invalid/v1", undefined],
+  ]) {
+    const modelConfig = catalogModelConfigFor(catalog, { modelId, baseUrl, vendorKey, apiStyle });
+    assert.deepEqual(modelConfig.promptCache, expected);
+    const runtimeModel = buildProviderModel({
+      id: "fixture", name: "Fixture", apiKey: "synthetic", vendorKey, apiStyle, modelId, baseUrl, modelConfig,
+    });
+    assert.deepEqual(runtimeModel.promptCache, expected, `configured endpoint: ${JSON.stringify(baseUrl)}`);
+  }
 });

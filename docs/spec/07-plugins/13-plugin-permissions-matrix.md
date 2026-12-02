@@ -10,6 +10,7 @@ Provide a permission–capability–risk–default-policy reference table for re
 |---|---|---|---|---|
 | `ui.panel` | low | Open the plugin panel | Granted at install | Needed by almost all UI plugins |
 | `ui.view` | low | `contributes.views` are listed in the work panel and may be opened | Granted at install | Same isolation as a panel window: sandboxed page, per-plugin partition, `net.domains` egress. Filtered by activation scope |
+| `ui.contextCards` | low | `contributes.contextCards`: host-rendered text groups and same-plugin click callbacks | Granted at install | Active local session ID and locale only; scoped, bounded and generation-checked. No renderer, transcript, files or global commands. |
 | `ui.theme` | low | `contributes.themes` CSS is loaded and offered in Settings; runtime `pi.themes.upsert` / `remove` / `list` and `pi.app.setTheme` (ADR 0260) | Granted at install | CSS is sanitized by the host; it cannot script. Declared `assets` are served over the host's read-only `plugin-asset:` scheme. `setTheme` may only select a built-in preference or a currently registered plugin theme. There is no per-plugin theme count cap |
 | `ui.settings` | low | `contributes.scenicThemes` adds a host-rendered data-only Settings entry | Granted at install | Also needs `ui.theme`; no plugin Settings HTML, CSS, JavaScript, or bridge (ADR 0287) |
 | `ui.window.appearance` | low | `contributes.windowAppearance` sets the native window background and Windows main-window corner request while one of the plugin's themes is selected | Granted at install | `#rrggbb` / `#rrggbbaa` background and integer `cornerRadius` 0..24 DIP; restores host background and the 12 DIP default request when the theme is gone. Windows 11 maps 0 to square and positive values to the system-rounded preference (not exact DIP radii); alpha is composited over the built-in theme color on its opaque window. Earlier Windows builds retain the requested DIP radius. macOS keeps native corners; its default translucent vibrancy surface ignores the colour, and the `Translucent window` switch turned off applies it to the opaque native surface (ADR 0332) |
@@ -24,6 +25,7 @@ Provide a permission–capability–risk–default-policy reference table for re
 | `fs.delete.workspace` | high | — | Downgraded on load to `fs.delete` with `own: true` | Legacy name; only the plugin's own output goes without asking |
 | `agent.tool.register` | high | Register an agent tool | Confirm at install | Tool execution is audited separately |
 | `agent.prompt.inject` | high | Activate the catalog and on-demand bodies from `contributes.skills` | Deny by default / strong confirmation | Easily leads to behavior hijacking |
+| `agent.modelContext` | high | `contributes.modelContext: true` and `onModelContext` | Confirm at install | Bounded, lower-trust context data for active managed turns in the plugin's project scope. No transcript, prompt, or draft read; never runs for standalone completion. |
 | `composer.transform` | medium | `contributes.composerTransforms` and `onComposerTransform` | Confirm at install | Runs only after an explicit Composer action. Receives the draft and optional model key, not session history or separate attachment/file-reference metadata; request and result are capped at 100,000 characters and audited |
 | `composer.suggest` | medium | `pi.composer.suggest` / `pi.composer.clearSuggestion` | Confirm at install | Writes one dismissible line into the placeholder layer of the Composer for the session on screen, only while the draft is empty and only for the turn the plugin names. The user takes it with Tab, drops it with Esc, and typing, sending, a session switch, a new turn, the plugin stopping, a reload or a window close all end it. The plugin never sends it and never reads the draft. Text is folded to one line and cut at 200 characters; the lifetime defaults to 120 s and is capped at 10 minutes. Audited; a place that will not show it answers `{ shown: false, reason }` instead of throwing |
 | `agent.extension` | high | Run `contributes.agentExtensions` modules inside the agent process | Explicit confirmation; local imports and development plugins only in v1.1 | Same access as the agent's own tools; the plugin sandbox does not apply (spec 16) |
@@ -31,7 +33,7 @@ Provide a permission–capability–risk–default-policy reference table for re
 | `provider.register` | high | `contributes.providers` become rows in the native provider list, owned by the plugin and refreshed from the manifest on load; unconfigured API-key rows with an endpoint also appear in Add Service, grouped by optional `category` and with optional hover/focus `description` | Explicit confirmation; local imports and development plugins only in v1.1, matching `agent.extension` | The user path refuses edits to the row (`PROVIDER_OWNED_BY_PLUGIN`); Add Service saves the key through the existing Host secret path. Only loaded plugins with this grant contribute entries; the chooser does not expose secrets or run plugin code. An empty API-key model list discovers models after key save. |
 | `provider.oauth` | high | `onProviderOAuth`; host-rendered `pi.providers.oauth.prompt` / `notify` for a declared OAuth provider | Explicit confirmation | Required with `provider.register` for `authKind: "oauth"`. The callback can read and refresh only that contribution's encrypted credential. The Host keeps refresh tokens out of the renderer and Agent Runtime. Host-mediated callback egress still needs `net.fetch` and `manifest.net.domains`; plugin entry code itself is not an OS sandbox. One account is stored per provider contribution; sign out clears it |
 | `net.fetch` | high | `net.fetch` | Deny by default | Confined to `manifest.net.domains`; an empty or malformed list means no egress (§2A) |
-| `net.connection` | high | `pi.connections.getCapabilities/list/request/cancel` | Explicit install grant and native connection setup | Only the calling plugin's user-configured connection, current revision and exact route/method grant; no credential getter, redirects or configuration through plugin/agent APIs ([spec 17](17-owned-extension-services.md)) |
+| `net.connection` | high | `pi.connections.getCapabilities/list/request/cancel` | Explicit install grant and native connection setup | Only the calling plugin's user-configured connection, current revision and exact route/method grant; no credential getter, redirects or configuration through plugin/agent APIs ([spec 19](19-owned-extension-services.md)) |
 | `net.websocket` | high | `pi.net.websocket.connect` / `send` / `close` (host-owned sockets; at most 4 per plugin, 1 MiB frames) | Deny by default | Confined to `manifest.net.domains` like `net.fetch`; a refused host never reaches the transport, and every socket is closed when the plugin unloads, is disabled, or crashes |
 | `net.anyHost` | high | Any host-owned egress path (`net.fetch`, `net.websocket`, panel session, remote HTTP MCP) | Confirm at install | Lifts the `manifest.net.domains` allowlist for user-typed endpoints (self-hosted servers); cloud metadata endpoints stay refused; nothing prompts at request time |
 | `shell.openExternal` | medium | Open external link | Confirm on first use | Prevents phishing links |
@@ -41,7 +43,7 @@ Provide a permission–capability–risk–default-policy reference table for re
 | `bus.publish` | medium | `bus.publish` to declared topics | Confirm at install | Other plugins can act on the message |
 | `bus.subscribe` | medium | `bus.subscribe` to declared patterns | Confirm at install | Can observe another plugin's messages |
 | `browser.cdp` | high | `pi.browser.*` against the host work-panel guest | Confirm at install | Guest bounds are clamped to the calling plugin view; CDP is allowlisted |
-| `desktop.control` | high | `pi.desktop.listOperations`, `pi.desktop.invoke`, including the reviewed `session/collaboration/*` operations | Confirm at install | Shared with the local MCP control plane's reviewed operation catalog, except for operations marked plugin-only: the six `session/collaboration/*` operations reach the plugin gateway but are deliberately absent from the MCP-visible catalog and have no renderer mutation channel; collaboration `spawn`/`send` additionally require an active plugin Agent tool invocation, whose source Session/turn/invocation identity is injected by the host; panel cancellation is limited to that plugin's own deliveries; a `dangerous` operation needs `confirm: true` from the plugin **and** the user's answer to a host-owned native dialog that names the catalog operation; the MCP bearer token and Electron channel names are never exposed |
+| `desktop.control` | high | `pi.desktop.listOperations`, `pi.desktop.invoke`, including the reviewed `session/collaboration/*` operations | Confirm at install | Shared with the local MCP control plane's reviewed operation catalog, except for operations marked plugin-only: the six `session/collaboration/*` operations reach the plugin gateway but are deliberately absent from the MCP-visible catalog and have no renderer mutation channel; collaboration `spawn`/`send` additionally require an active plugin Agent tool invocation, whose source Session/turn/invocation identity is injected by the host; panel cancellation is limited to that plugin's own deliveries; a `dangerous` operation needs `confirm: true` from the plugin **and** the user's answer to a host-owned native dialog that names the catalog operation; session reads (`session/list`, `session/get`, `session/listMessages`, `session/listRevisions`) are filtered by activation scope like `session.getActive` (#2377); the MCP bearer token and Electron channel names are never exposed |
 | `ui.microphone` | medium | `navigator.mediaDevices.getUserMedia({ audio: true })` inside the plugin's isolated panel | Confirm at install | Audio only; camera and every other device permission stay denied; no native handle or host secret reaches the plugin |
 | `audio.capture.background` | high | `pi.audio.getInputDevices`, `openInput`, `closeInput`, `getCaptureState`, `onInputFrame` / `offInputFrame` (registered in the plugin API and gated by this permission; the two synchronous registration helpers throw the coded refusal) | Deny by default | Host owns the device; PCM16 frames only, no device handle or `MediaStream`. The host has no device backend yet, so an authorized call is refused with a coded `UNSUPPORTED` (audited); no device is opened |
 | `audio.playback.background` | medium | `pi.audio.openOutput`, `writeOutput`, `stopOutput`, `closeOutput` (registered in the plugin API and gated by this permission) | Confirm at install | Host-owned playback queue, PCM16 only. The host has no device backend yet, so an authorized call is refused with a coded `UNSUPPORTED` (audited); no device is opened |
@@ -49,14 +51,26 @@ Provide a permission–capability–risk–default-policy reference table for re
 | `models.list` | medium | `pi.models.list` | Confirm at install | Ready provider/model rows only; no secrets |
 | `project.create` | high | `pi.project.create` and explicit `projectId` on session import | Confirm at install | Creates or reuses a durable project row without activating the workspace; imported sessions remain unbound unless the id is supplied |
 | `session.read` | high | `pi.session.getLlmContext` | Confirm at install | In-flight tool session only; compaction-aware projection (D019 / D336) |
+| `session.observe` | medium | `session:turnStarted`, `session:userMessagePersisted` | Confirm at install | Session, turn, and persisted message identifiers only; plugin process only, subject to the session's project scope. No transcript or Composer access. |
 | `session.autoTitle` | high | `pi.session.getAutoTitleContext`, `pi.session.setAutoTitle` | Confirm at install | First user prompt (≤1,000 chars) and first assistant reply (≤500 chars) only, for default-titled sessions; title writes are compare-and-set. It does not grant transcript reads |
 | `session.import` | high | `pi.session.import`, `pi.session.importBatch` | Confirm at install | Imports only into the calling plugin's declared session sources; bounded and rate-limited |
 | `session.read.own` | medium | `pi.session.list`, `pi.session.get`, `pi.session.listMessages` | Confirm at install | Reads only sessions imported by the calling plugin; no cross-plugin access |
 | `session.update.own` | medium | `pi.session.rename` | Confirm at install | Renames only the calling plugin's active imported sessions |
 | `session.delete.own` | high | `pi.session.delete` | Confirm at install | Trash/purge only the calling plugin's imported sessions; rate-limited |
+| `session.read.all` | high | `pi.session.list`, `pi.session.get`, `pi.session.listMessages` | Confirm at install | Reads **any** live session, including the conversations the user created in this app: title, project, model binding, and full message history with tool payloads. `.all` is a separate grant from `session.read.own` and wins when both are declared; the audit line records which scope authorised the call (ADR 0340) |
+| `session.update.all` | high | `pi.session.rename`, `pi.session.appendMessage`, `pi.session.replaceMessages` | Confirm at install | Renames any session and rewrites its transcript: append, replace, or delete-single-message. Rewrites are refused while a turn is running (`TURN_RUNNING`) and rate-limited. A rename claims the manual title source, so `session.autoTitle` cannot overwrite it afterwards |
+| `session.delete.all` | high | `pi.session.delete`, `pi.session.deleteMessage`, `pi.session.truncateFrom` | Confirm at install | Trash/purge any session and cut or delete its messages. Keeps the session-delete rate limit; message rewrites share a 60/min message-write budget |
 | `usage.read` | medium | `pi.usage.listTurns` | Confirm at install | Read-only listing of completed-turn facts (per-turn token counters and identifiers, keyset-paginated); no message body and no write path |
 | `agent.complete` | high | `pi.agent.complete` | Confirm at install | Host-owned one-shot; spends user quota; `includeSessionContext` also needs `session.read` |
 | `speech.adapter.register` | high | `pi.speech.registerAdapter` / `unregisterAdapter` | Confirm at install | Registers a speech protocol. Handles stay in the guest; HTTP plans are executed by the host with the bound provider key and must stay on that origin. Built-in protocol ids are reserved |
+
+The Default policy column is the intended policy. The current host does not
+apply it per permission: the install and update review lists every declared
+permission, marking the ones an update adds, and the installer refuses a grant
+that leaves any declared permission out (`PLUGIN_PERMISSION_DENIED: missing
+grant for <permission>`). Nothing prompts again at first use — `clipboard.*`
+and `shell.openExternal` only check the stored grant. Auto-update skips any
+update that adds permissions (§5).
 
 ## 2A. A permission is the switch; the manifest carries the range
 
@@ -67,7 +81,7 @@ install time.
 
 | Field | Bounds | Absent or empty means |
 |---|---|---|
-| `net.domains` | The panel session, `pi.net.fetch`, WebSockets and remote HTTP MCP endpoints | No egress through those APIs, whatever `net.fetch` says; managed connections instead require a separate native endpoint/route grant (spec 17) |
+| `net.domains` | The panel session, `pi.net.fetch`, WebSockets and remote HTTP MCP endpoints | No egress through those APIs, whatever `net.fetch` says; managed connections instead require a separate native endpoint/route grant (spec 19) |
 | `fs.read` / `fs.write` / `fs.delete` | Which paths that file mode may touch | No standing reach; every access falls to a confirmation |
 
 Failing closed on an absent field is what makes the two safe to omit: a
@@ -99,10 +113,12 @@ plugin, so it carries three bounds the other modes do not:
 ## 3. Permission dependencies
 
 - `ui.panel` is required to load a panel entry
-- `ui.view` is required to contribute work panel views; it is independent of
-  `ui.panel`, so a plugin may ship docked views without a detached window
+- `ui.view` is required to contribute views, docked work panel views and
+  sidebar pages alike; it is independent of `ui.panel`, so a plugin may ship
+  views without a detached window. A sidebar page has no capability a work
+  panel view lacks
 - `ui.view` also covers `pi.ui.revealView`, which shows one of the plugin's own
-  views in a session's work panel; following the selected session
+  work panel views in a session's work panel; following the selected session
   (`pi.session.getActive`, `session:activated`) needs no permission
 - `agent.tool.register` is required to contribute agentTools
 - When `fs.write` is present, it is recommended to also declare `fs.read`
@@ -111,13 +127,22 @@ plugin, so it carries three bounds the other modes do not:
 - `fs.requestDirectory` (the `userSelected` root) is gated on `fs.read`; writing
   or deleting inside the chosen directory still needs `fs.write` / `fs.delete`
 - A contribution whose permission is missing fails manifest validation
-  (`themes`, `mcpServers`, `services`, `bus`); `skills` is the exception and is
-  skipped at load time instead (see
-  [02-plugin-manifest-schema.md](02-plugin-manifest-schema.md) §7)
+  (`themes`, `views`, `providers` and OAuth providers, `agentExtensions`,
+  `composerTransforms`, `globalShortcuts`, `windowAppearance`, `mcpServers`,
+  `services`, `bus`); `skills` is the exception and is skipped at load time
+  instead, and `scenicThemes` without `ui.settings` and `ui.theme` is not shown
+  (see [02-plugin-manifest-schema.md](02-plugin-manifest-schema.md) §7)
 - Lifecycle and state events need no permission: `workspace:changed`,
-  `session:modelChanged`, `session:turnEnded`, and `plugin:settingsChanged`
-  arrive on the existing plugin event channel, and subscribing to an unknown
+  `appearance:changed`, `session:modelChanged`, `session:turnEnded`,
+  `session:activated`, and `plugin:settingsChanged` arrive on the existing plugin event channel, and subscribing to an unknown
   event name does not error
+- `session.read.all` / `session.update.all` / `session.delete.all` each replace
+  the matching `.own` grant rather than extending it: a manifest may declare
+  both, and `.all` wins. Message-level writes (`pi.session.appendMessage`,
+  `replaceMessages`, `deleteMessage`, `truncateFrom`) exist only under `.all`,
+  because rewriting a transcript is never an imported-session operation
+  (ADR 0340). `session.autoTitle` stays the narrow title path and does not
+  imply any session read grant
 
 ## 3A. Plan operating-state rule
 
@@ -133,25 +158,28 @@ sandbox (ADR 0211).
 
 ## 4. Permission display copy
 
-English is the primary copy. The zh-CN column holds the localized example strings.
-A file permission is never shown alone: the declared scope is rendered beside it,
-so "Modify the files it lists" is followed by the list.
+The copy below is the `plugins.permissions.*` entry in the en and zh-CN catalogs
+(`packages/i18n/src/locales/`). The install and update review shows this label
+with the matching `plugins.permissionHelp.*` line under it, and the Plugins page
+shows it as a chip; the label falls back to the raw permission key when the
+catalog has no entry.
+The declared file scope is shown beside the permissions on the installed
+plugin's row (Files), so "Edit files" is followed by the list.
 
-| Permission | English copy | zh-CN example |
+| Permission | English copy | zh-CN copy |
 |---|---|---|
-| `fs.read` | Read the files it lists | 读取它列出的文件 |
-| `clipboard.read` | Read the current clipboard and retained history | 读取当前剪贴板和保留的历史 |
-| `fs.write` | Modify the files it lists | 修改它列出的文件 |
-| `fs.delete` | Delete the files it lists, to the trash | 删除它列出的文件（进回收站） |
+| `fs.read` | Read files | 读取文件 |
+| `clipboard.read` | Read the clipboard and its history | 读取剪贴板及其历史 |
+| `fs.write` | Edit files | 修改文件 |
+| `fs.delete` | Delete files | 删除文件 |
 | `notify` | Show in-app and native notifications | 显示应用内和系统通知 |
-| `agent.tool.register` | Provide executable tools to the AI Agent | 向 AI Agent 提供可执行工具 |
+| `agent.tool.register` | Add tools for the agent | 为智能体添加工具 |
 | `agent.prompt.inject` | Adjust agent instructions | 调整智能体指令 |
 | `agent.extension` | Run code inside the agent | 在 agent 内运行代码 |
 | `renderer.extension` | Draw UI in chat slots | 在聊天插槽绘制界面 |
-| `net.fetch` | Access the network | 访问网络 |
+| `net.fetch` | Use the network | 访问网络 |
 | `shell.openExternal` | Open external links | 打开外部链接 |
 | `ui.theme` | Provide a theme | 提供主题 |
-| `ui.settings` | Add a sandboxed Settings entry in Extensions | 在“扩展”中添加沙盒设置项 |
 | `ui.window.appearance` | Customize window appearance | 自定义窗口外观 |
 | `mcp.server.local` | Run a local MCP server | 运行本地 MCP 服务 |
 | `mcp.server.remote` | Reach a remote MCP server | 连接远端 MCP 服务 |
@@ -161,10 +189,6 @@ so "Modify the files it lists" is followed by the list.
 | `browser.cdp` | Control the work-panel browser | 控制工作面板浏览器 |
 | `models.list` | List authenticated models | 列出已登录的模型 |
 | `session.read` | Read the current conversation sent to the model | 读取当前发给模型的对话 |
-| `session.import` | Import bounded session history into your declared sources | 导入受限的会话历史到已声明的数据源 |
-| `session.read.own` | Read sessions imported by this plugin | 读取此插件导入的会话 |
-| `session.update.own` | Rename sessions imported by this plugin | 重命名此插件导入的会话 |
-| `session.delete.own` | Trash or purge sessions imported by this plugin | 将此插件导入的会话移入回收站或清除 |
 | `usage.read` | Read usage statistics | 读取用量统计 |
 | `agent.complete` | Run a one-shot completion with your models | 用你的模型发起一次补全 |
 | `composer.transform` | Transform text in the Composer | 转换输入框中的文本 |
@@ -174,6 +198,20 @@ so "Modify the files it lists" is followed by the list.
 | `audio.playback.background` | Play audio in the background | 后台播放声音 |
 | `keyboard.globalShortcut` | Register system-wide shortcuts | 注册系统级快捷键 |
 | `net.websocket` | Open real-time connections | 建立实时双向连接 |
+| `ui.panel` | Show a plugin panel | 显示插件面板 |
+| `ui.microphone` | Use the microphone | 使用麦克风 |
+| `clipboard.write` | Write to the clipboard | 写入剪贴板 |
+| `provider.register` | Add providers to the model list | 将服务添加到模型列表 |
+| `provider.oauth` | Sign in to a provider with OAuth | 通过 OAuth 登录 Provider |
+| `desktop.control` | Control the desktop | 控制桌面操作 |
+| `net.anyHost` | Access any network address | 访问任意网络地址 |
+| `session.autoTitle` | Read first-turn title context and update automatic titles | 读取首轮标题上下文并更新自动标题 |
+| `session.read.all` | Read any conversation, including yours | 读取任意会话，包括你自己的对话 |
+| `session.update.all` | Rewrite any conversation, including its messages | 改写任意会话，包括修改其消息 |
+| `session.delete.all` | Delete any conversation, including yours | 删除任意会话，包括你自己的对话 |
+
+These permissions have no catalog entry today and are shown as their raw key:
+`ui.settings`, `session.import`, `session.read.own`, `session.update.own`, `session.delete.own`, `ui.view`, `project.create`.
 
 ## 5. Adding permissions on upgrade
 
@@ -222,14 +260,14 @@ visible workspace for a panel call (ADR 0266).
 8. A plugin declaring only the legacy `fs.*.workspace` names loses write and
    delete reach, and the Plugins page says so
 
-## Workspace execution amendment (ADR 0340)
+## Workspace execution amendment (ADR 0349)
 
-[Workspace execution](18-workspace-execution.md) is the implemented candidate
+[Workspace execution](20-workspace-execution.md) is the implemented candidate
 contract for optional backend placement, captured workspace/session ownership,
 SDK processes/terminals, MCP placement, resources and disconnect behavior.
 It amends Desktop-only backend assumptions in this document. Omitted execution
 metadata retains legacy behavior. Model/device/renderer integrations and local
 Agent persistence remain on Desktop; native remote execution requires separate
 Host/package consent and is not an OS sandbox. See
-[ADR 0340](../../adr/0340-workspace-plugin-execution.md) for the decision and
-spec 18 for migration, limits and release acceptance requirements.
+[ADR 0349](../../adr/0349-workspace-plugin-execution.md) for the decision and
+spec 20 for migration, limits and release acceptance requirements.

@@ -1,0 +1,174 @@
+diff --git a/main.js b/main.js
+--- a/main.js
++++ b/main.js
+@@ -453,7 +453,7 @@
+ function samePath(left, right) {
+   const a = canonicalPath(left);
+   const b = canonicalPath(right);
+-  return a === b || a.toLowerCase() === b.toLowerCase();
++  return a === b || (process.platform === "win32" && a.toLowerCase() === b.toLowerCase());
+ }
+ 
+ /** roots 里按路径命中一个 root：先精确比，再忽略大小写比一次。 */
+@@ -825,6 +825,8 @@
+ 
+     const timer = setTimeout(() => {
+       timedOut = true;
++      // close 可能被后代进程继承的管道拖住；截止时间必须直接结束等待。
++      finish(reject, fail("GIT_TIMEOUT", "git command timed out"));
+       child.kill("SIGKILL");
+       // Inherited pipes can delay close; settle at the deadline instead.
+       finish(reject, fail("GIT_TIMEOUT", "git command timed out"));
+@@ -1113,7 +1115,7 @@
+ 
+ /** 打开一个文件时问一句「它有没有改动」：列表收起时右侧也要有「变更」可看。 */
+ async function gitInfoFor(abs, rel) {
+-  if (!rel) return null;
++  if (!rel || isAbsolutePath(rel)) return null;
+   const root = await currentRoot();
+   // 项目外（宿主自选的会话临时文件 / 附件）没有根内基点，与 git 无关。
+   if (!root || !isInside(root.path, abs)) return null;
+@@ -2440,6 +2442,7 @@
+ }
+ 
+ async function handleEditors() {
++  if ((await pi.workspace.getContext?.())?.authority.kind === "remote") return {ok:true,platform:PLATFORM,stamp:todayStamp(),editors:[]};
+   const cache = await detectEditors();
+   return {
+     ok: true,
+@@ -2451,6 +2454,7 @@
+ }
+ 
+ async function handleOpenWith(payload) {
++  if ((await pi.workspace.getContext?.())?.authority.kind === "remote") throw fail("UNSUPPORTED", "Use the Desktop download-and-open action for remote files");
+   if (payload?.external === true) {
+     // 编辑器 command 绝不由视图指定，只认 id；external 是「宿主自己选定的项目外路径」
+     // 那条通道的标记，这里不该出现——与其放行，不如明确拒绝。
+@@ -2993,7 +2997,11 @@
+ }
+ 
+ async function handleWrite(payload) {
+-  const { abs, rel } = await resolveTarget(payload, "write");
++  const { abs, rel, rootPath } = await resolveTarget(payload, "write");
++  // Recheck the resolved target: selection can change while resolving a path.
++  if (payload?.external !== true && payload?.expectedRoot && !samePath(rootPath ?? "", payload.expectedRoot)) {
++    throw fail("WORKSPACE_CHANGED", "The selected folder changed before this document could be saved.");
++  }
+ 
+   // 工作簿只读的第二道闸门：视图拿到的是从 xlsx 里派生出来的表格文本，不是文件
+   // 字节，写回会把整个工作簿替换成纯文本（数据全丢）。视图已经不给「编辑」页签，
+@@ -3909,8 +3917,8 @@
+   if (!handler) return { ok: false, code: "UNSUPPORTED", message: `unknown channel: ${channel}` };
+   try {
+     const workspace = await pi.workspace.get();
+-    if (channel === 'fm.write' && payload?.expectedRoot && (!workspace || !samePath(selectedRootOf(workspace)?.path ?? '', payload.expectedRoot))) {
+-      throw fail('WORKSPACE_CHANGED', 'The selected folder changed before this document could be saved.');
++    if (channel === "fm.write" && payload?.expectedRoot && (!workspace?.path || !samePath(selectedRootOf(workspace).path, payload.expectedRoot))) {
++      throw fail("WORKSPACE_CHANGED", "The selected folder changed before this document could be saved.");
+     }
+     if (payload?.workspacePath !== undefined && payload.workspacePath !== workspace?.path) {
+       throw fail("WORKSPACE_CHANGED", "The workspace changed while the file was loading");
+@@ -3956,6 +3964,23 @@
+   onLoad,
+   onUnload,
+   onPanelInvoke,
++  async onWorkspaceInvoke(channel, payload) {
++    if (payload?.external === true) {
++      return { ok: false, code: "PERMISSION_DENIED", message: "External files are handled by the Desktop entry" };
++    }
++    return onPanelInvoke(channel, payload);
++  },
++  async onLocalFileInvoke(channel, payload) {
++    if (payload?.external !== true || !["fm.read", "fm.write"].includes(channel)) {
++      return { ok: false, code: "PERMISSION_DENIED", message: "Only the host-selected local file can be read or saved" };
++    }
++    try {
++      await pi.fs.stat(payload.path);
++      return await CHANNELS[channel](payload);
++    } catch (error) {
++      return toFailure(error);
++    }
++  },
+   // 纯解析函数：verify-git.mjs 直接拿它们单测（porcelain / numstat / unified
+   // diff 的形态很容易在 git 升级时悄悄变一次，解析必须能被断言）。
+   internals: {
+diff --git a/manifest.json b/manifest.json
+--- a/manifest.json
++++ b/manifest.json
+@@ -8,12 +8,12 @@
+     "en": {
+       "name": "File Manager",
+       "description": "Browse, preview and edit project files. The bottom Git workspace offers repository setup, changes, history, staging, commits and remote synchronization.",
+-      "safetyNotes": "Local file operations use Node fs outside the host permission gateway. Project paths are confined to the selected folder and credential paths are blocked; host-selected external files may also be edited. Saves are atomic and recursive deletion asks for confirmation. SQLite and workbook previews are read-only. Installed Git is used to initialize repositories, change the index and create local commits. Explicit fetch, pull/rebase and push actions can contact configured remotes; pulling changes the working tree, and confirmed force-with-lease can rewrite remote history. No arbitrary command entry. SSH workspaces are read-only via the Host SDK and do not use local Git."
++      "safetyNotes": "Local file operations use Node fs outside the host permission gateway. Project paths are confined to the selected folder and credential paths are blocked; host-selected external files may also be edited. Saves are atomic and recursive deletion asks for confirmation. SQLite and workbook previews are read-only. Installed Git is used to initialize repositories, change the index and create local commits. Explicit fetch, pull/rebase and push actions can contact configured remotes; pulling changes the working tree, and confirmed force-with-lease can rewrite remote history. No arbitrary command entry. Native workspace code runs with the account’s OS privileges, outside the SDK sandbox. Each SSH Host and package version requires explicit approval; older or declined hosts use scoped read-only access. Remote graphical programs are not launched. Default-app opens download a separate local copy without writeback, and HTML previews use bounded host reads."
+     },
+     "zh-CN": {
+       "name": "文件管理器",
+       "description": "项目文件管理器：自动刷新的目录树、拖拽移动与文件预览编辑。底部 Git 入口支持初始化仓库、查看差异与历史、暂存、提交及远端同步。",
+-      "safetyNotes": "本地文件读写由插件通过 Node fs 执行，不经过宿主权限网关。限制路径范围并拒绝凭据路径；宿主指名的项目外文件也可读写。保存为原子操作，递归删除前确认。数据库和工作簿预览只读。通过本机 Git 初始化仓库、修改索引与提交；显式获取、拉取、变基拉取、推送可联系仓库已配置的远端。拉取可修改工作树，确认带租约强推可改写远端历史。不提供任意命令输入。SSH 工作区只读，不调用本地 Git。"
++      "safetyNotes": "本地文件读写由插件通过 Node fs 执行，不经过宿主权限网关。限制路径范围并拒绝凭据路径；宿主指名的项目外文件也可读写。保存为原子操作，递归删除前确认。数据库和工作簿预览只读。通过本机 Git 初始化仓库、修改索引与提交；显式获取、拉取、变基拉取、推送可联系仓库已配置的远端。拉取可修改工作树，确认带租约强推可改写远端历史。不提供任意命令输入。原生工作区代码以相应账户的系统权限运行，不受 SDK 沙箱约束。每个 SSH 主机与插件包均须明确授权；旧主机或未授权时仅提供限定范围的只读访问。不在远端启动图形程序；默认应用打开的是独立下载副本，不会写回，HTML 通过宿主限额读取。"
+     }
+   },
+   "author": "Tioit-Wang",
+@@ -21,9 +21,9 @@
+     "productivity",
+     "community"
+   ],
+-  "changelog": "Desktop: Preserve directory navigation, filename validation and Git timeouts. 0.13.0：首次加载显示低开销骨架屏，刷新时保留已有内容，支持减少动态效果。0.12.0：文件查看与编辑支持多标签、独立草稿及逐个保存和关闭。0.11.0：文件与 Git 切换移到底部常驻栏。新增初始化引导、改动与历史页、批量暂存和远端同步操作。",
+-  "safetyNotes": "本地读写使用 Node fs，不经过宿主权限网关；限制在当前项目，宿主明确选择的外部文件除外。拒绝凭据路径，原子保存并记录写入审计，递归删除前确认。Git 远端操作仅由用户发起；拉取可能修改工作树，推送和带租约强推可能更新或改写已配置远端的历史。SSH 工作区只读。",
+-  "main": "main.js",
++  "changelog": "Desktop: Run native project operations beside local or authorized SSH workspaces, keep host-selected attachments on Desktop, and support dragging a local file into Composer. Preserve directory navigation, filename validation and Git timeouts. 0.13.0：首次加载显示低开销骨架屏，刷新时保留已有内容，支持减少动态效果。0.12.0：文件查看与编辑支持多标签、独立草稿及逐个保存和关闭。0.11.0：文件与 Git 切换移到底部常驻栏。新增初始化引导、改动与历史页、批量暂存和远端同步操作。",
++  "safetyNotes": "本地读写使用 Node fs，不经过宿主权限网关；限制在当前项目，宿主明确选择的外部文件除外。拒绝凭据路径，原子保存并记录写入审计，递归删除前确认。Git 远端操作仅由用户发起；拉取可能修改工作树，推送和带租约强推可能更新或改写已配置远端的历史。原生工作区代码以相应账户的系统权限运行，不受 SDK 沙箱约束。每个 SSH 主机与插件包均须明确授权；旧主机或未授权时仅提供限定范围的只读访问。不在远端启动图形程序；默认应用打开的是独立下载副本，不会写回，HTML 通过宿主限额读取。",
++  "main": "desktop.js",
+   "contributes": {
+     "views": [
+       {
+@@ -56,5 +56,9 @@
+   "activationEvents": [
+     "onStartup"
+   ],
+-  "license": "MIT"
++  "license": "MIT",
++  "execution": {
++    "main": "desktop",
++    "workspaceMain": "main.js"
++  }
+ }
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -1,3 +1,5 @@
++> **PI-Desktop bundled edition:** Native project operations run on the selected local or explicitly approved SSH workspace. The read-only remote behavior documented below applies to older hosts and hosts where native execution was declined. Host-selected local attachments remain on Desktop. See [UPSTREAM.md](UPSTREAM.md) for the bundled runtime contract.
++
+ # 文件管理器（File Manager）
+ 
+ ## SSH workspaces
+diff --git a/desktop.js b/desktop.js
+new file mode 100644
+--- /dev/null
++++ b/desktop.js
+@@ -0,0 +1,24 @@
++"use strict";
++
++// Desktop owns local attachments; native project operations run beside their files.
++const engine = require("./main.js");
++module.exports = {
++  onLoad: engine.onLoad,
++  onUnload: engine.onUnload,
++  async onPanelInvoke(channel, payload) {
++    // A host-selected attachment stays local even if remote workspace execution was refused.
++    if (payload?.external === true) return engine.onLocalFileInvoke(channel, payload);
++
++    let context;
++    try {
++      context = await pi.workspace.getContext?.();
++    } catch (error) {
++      if (error?.code !== "UNSUPPORTED") throw error;
++    }
++    if (!context || typeof pi.workspace.invoke !== "function") return engine.onPanelInvoke(channel, payload);
++    if (context.authority?.kind === "remote" && typeof pi.workspace.isAvailable === "function" && !await pi.workspace.isAvailable()) {
++      return engine.onPanelInvoke(channel, payload);
++    }
++    return pi.workspace.invoke(channel, payload);
++  },
++};

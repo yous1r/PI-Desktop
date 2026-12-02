@@ -53,8 +53,10 @@ E2E harnesses point a build at a throwaway profile with it.
 7. Create main window / renderer
 8. Renderer performs `app/getVersion` healthcheck through main
 
-If step 3–4 fails: block app with recovery message. Before a successful host
-boot serves RPC, host-core transactionally marks prior pending approvals and
+If the first `app.handshake` times out, Main disposes the failed child and
+starts a fresh one once in the same launch. Shutdown and other startup errors
+bypass this retry. If startup still fails, show the recovery surface. Before
+a successful host boot serves RPC, host-core transactionally marks prior pending approvals and
 queued/running `plan_approvals` execution states interrupted and aborts their
 running turns. This internal process-epoch fence is not serialized or sent over
 the protocol.
@@ -105,7 +107,7 @@ errors remain readable instead of becoming replacement characters.
 
 | Crash | Policy |
 |---|---|
-| Renderer crash | reload the current window after an unexpected renderer exit, unless the window is closing or the app is quitting; keep host/agent processes; same-host reload restores only live pending Plan/Goal approvals and their deadlines, not terminal cards |
+| Renderer crash | reload the current window after an unexpected renderer exit, unless the window is closing or the app is quitting; keep host/agent processes; same-host reload restores only live pending Plan/Goal approvals and their deadlines, not terminal cards. Five consecutive unexpected exits with no successful load in between stop the reloads: the first time, write `<userData>/renderer-crash-loop.json` and relaunch once without hardware acceleration through the confirmed-quit shutdown; when the marker already exists or cannot be written, show a localized dialog (open log folder / quit). While the marker exists, boot disables hardware acceleration before `ready`; a single renderer that stays loaded for 10 minutes clears it |
 | Rust host crash | mark app degraded, interrupt pending/queued/running approval work, keep pending sessions in their contract mode (Plan or Goal) and already-approved sessions in Agent, attempt restart host, and fail active sessions closed |
 | Node agent crash | abort active turns and live approval waiters/queue entries, keep pending sessions in their contract mode, preserve already-approved Agent mode in Rust, restart sidecar, and never replay an execution; the sidecar's stderr tail is classified at exit — a V8 heap-exhaustion banner settles the owning turn as `AGENT_SIDECAR_OOM`, any other unexpected exit as `AGENT_SIDECAR_CRASHED` (issue #1077) |
 | Electron main crash | full app exit |
@@ -268,6 +270,16 @@ checkpoint of every running session is flushed and `session.endTurn` is asked
 to `recoverInflight`, so the streamed text becomes the turn's `aborted` row
 instead of vanishing with the process.
 
+On an unexpected sidecar exit, Electron Main cancels the affected sessions'
+extension prompts and plugin tools. After checkpoint recovery it records the
+classified error as an assistant transcript row and publishes a terminal
+renderer event for each turn that still owns its session. Foreground and
+background sessions clear their running state and settle live tool rows.
+Agent Host closes the turn as interrupted with the same error code before
+queued work can resume. Turn finalization waits for the Host to acknowledge
+the crash row. If the Host cannot accept the row, the persistence outbox
+spools it before finalization releases the queue.
+
 Minimizing the main window is a resident-shell action, not an application
 shutdown. On Windows/Linux, explicit application minimize actions use the
 native taskbar transition and keep the process alive; clicking the Windows
@@ -278,6 +290,15 @@ windows and an explicit Quit action. Quit from the tray, the existing close
 path, or an update install still enters the normal shutdown sequence above;
 destroying the tray happens during `before-quit` so shutdown cannot be
 intercepted by a stale shell affordance.
+
+`before-quit` alone is not a shutdown signal: the first explicit quit is held
+for the D363 confirmation, and Cancel keeps the app running. Only the shutdown
+handler listens to `before-quit`. Long-lived main-process services that must
+survive a cancelled quit — the scheduled-task runner and the voice service —
+register through `onConfirmedQuit` (`electron/main/bootstrap/confirmed-quit.ts`)
+and stop only once the quit is committed. A service that stopped from its own
+`before-quit` listener stayed stopped after Cancel until the next restart
+(issue #2048).
 
 On macOS the app runs under the regular (foreground) activation policy for its
 whole lifetime, so it is always listed in the Dock and Cmd+Tab: Main never

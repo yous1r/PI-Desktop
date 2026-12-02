@@ -8,14 +8,7 @@ import {
   registerSessionMessageRewrite,
 } from "./session-transcript-updates";
 
-type OptimisticFileReference = {
-  path: string;
-  name: string;
-  kind?: "image" | "file" | "session";
-  mimeType?: string;
-  /** Large-text paste tokens travel inline in the text, not as attachments. */
-  token?: string;
-};
+import type { ComposerDraftFileReference } from "./composer-smart-stop";
 
 const OPTIMISTIC_USER_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MAX_OPTIMISTIC_ECHO_DELAY_MS = 30_000;
@@ -30,17 +23,18 @@ const IMAGE_PATH_PATTERN = /\.(avif|bmp|gif|heic|jpe?g|png|tiff?|webp)$/i;
 export function optimisticUserMessage(
   id: string,
   content: string,
-  fileReferences: readonly OptimisticFileReference[] = [],
+  fileReferences: readonly ComposerDraftFileReference[] = [],
   createdAt: string = new Date().toISOString(),
 ): UiMessage {
   // A plain file chip travels as `@path` text and needs no attachment row, but
   // an image chip is one: it also records where its path sits, so the row shows
   // the image in place before the durable echo arrives (D288).
   const rendered = fileReferences.flatMap((reference) => {
+    if (reference.kind === "directory" || reference.kind === "agent" || reference.kind === "skill") return [];
     const kind =
       reference.kind ??
       (IMAGE_PATH_PATTERN.test(reference.path) ? ("image" as const) : ("file" as const));
-    return reference.token && kind !== "image" ? [] : [{ reference, kind }];
+    return reference.token && kind !== "image" && !reference.localReference ? [] : [{ reference, kind }];
   });
   const spans = locateInlinePromptPaths(
     content,
@@ -50,6 +44,8 @@ export function optimisticUserMessage(
     kind,
     name: reference.name,
     ref: reference.path,
+    ...(reference.size !== undefined ? { size: reference.size } : {}),
+    ...(reference.localReference ? { localReference: reference.localReference } : {}),
     ...(reference.mimeType ? { mimeType: reference.mimeType } : {}),
     ...(spans[index] ? { inlinePath: formatPromptPathText(reference.path) } : {}),
   }));
@@ -97,6 +93,28 @@ export function projectMessageEnd(
   return failed && empty && !event.message.error
     ? removeLiveSessionMessage(next, event.message.id)
     : upsertLiveSessionMessage(next, event.message);
+}
+
+export function settleTranscriptAfterError(
+  messages: UiMessage[],
+  aborted: boolean,
+): UiMessage[] {
+  return messages
+    .filter((message) => !(
+      message.role === "assistant" &&
+      message.status === "aborted" &&
+      !message.content.trim() &&
+      !(message.thinking || "").trim()
+    ))
+    .map((message) => {
+      if (message.role === "tool" && message.toolStatus === "running") {
+        return { ...message, toolStatus: "error", status: "error", isError: true };
+      }
+      if (message.role === "assistant" && message.status === "streaming") {
+        return { ...message, status: aborted ? "aborted" : "error" };
+      }
+      return message;
+    });
 }
 
 /**

@@ -34,11 +34,17 @@ pub struct QueuedTurnInput {
     pub idempotency_key: Option<String>,
     pub input_hash: String,
     pub content: String,
+    #[serde(default)]
+    pub start_goal: bool,
     pub session_message_id: Option<String>,
     pub user_message_id: Option<String>,
     pub voice_origin: Option<VoiceOrigin>,
     pub attachments: Option<Value>,
     pub permission_mode: String,
+    /// Host-enforced ceiling of the turn this entry starts (spec §7.3);
+    /// absent when no ceiling binds the admitting principal.
+    #[serde(default)]
+    pub permission_ceiling: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -51,6 +57,7 @@ pub struct QueuedTurn {
     pub idempotency_key: Option<String>,
     pub input_hash: String,
     pub content: String,
+    pub start_goal: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_message_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -60,6 +67,8 @@ pub struct QueuedTurn {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attachments: Option<Value>,
     pub permission_mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_ceiling: Option<String>,
     pub position: i64,
     /// Set once the entry is promoted ("send now"). The value is the entry's
     /// place inside the session's priority block, so promotions leave in the
@@ -90,9 +99,11 @@ fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedTurn> {
         idempotency_key: row.get(3)?,
         input_hash: row.get(4)?,
         content: row.get(5)?,
+        start_goal: row.get(14)?,
         session_message_id: row.get(10)?,
         attachments: attachments.and_then(|text| serde_json::from_str(&text).ok()),
         permission_mode: row.get(7)?,
+        permission_ceiling: row.get(15)?,
         position: row.get(8)?,
         priority: row.get(11)?,
         user_message_id: row.get(12)?,
@@ -103,7 +114,7 @@ fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedTurn> {
 
 const SELECT: &str = "SELECT id, session_id, principal, idempotency_key, input_hash, content,
         attachments_json, permission_mode, position, created_at, session_message_id, priority,
-        user_message_id, voice_origin_json
+        user_message_id, voice_origin_json, start_goal, permission_ceiling
  FROM turn_queue";
 
 /// Delivery order: promoted entries first in click order (ascending
@@ -113,7 +124,7 @@ const ORDER_BY: &str = "ORDER BY (priority IS NULL) ASC, priority ASC, position 
 /// Append an entry. A reused `(session, principal, idempotencyKey)` returns
 /// the existing entry when the input hash matches and fails with
 /// `IDEMPOTENCY_CONFLICT` otherwise; a full queue fails with `QUEUE_FULL`.
-pub fn push(db: &Database, input: QueuedTurnInput) -> Result<QueuedTurn> {
+pub fn push(db: &Database, mut input: QueuedTurnInput) -> Result<QueuedTurn> {
     if let Some(origin) = &input.voice_origin {
         if origin.call_id.trim().is_empty()
             || origin.call_id.len() > 128
@@ -127,6 +138,11 @@ pub fn push(db: &Database, input: QueuedTurnInput) -> Result<QueuedTurn> {
             return Err(anyhow!(
                 "INVALID_ARGUMENT: invalid voice-origin queue metadata"
             ));
+        }
+    }
+    if let Some(ceiling) = input.permission_ceiling.as_deref() {
+        if !crate::turn_permissions::is_ceiling_mode(ceiling) {
+            return Err(anyhow!("INVALID_ARGUMENT: invalid permission ceiling"));
         }
     }
     let conn = db.conn();
@@ -149,13 +165,36 @@ pub fn push(db: &Database, input: QueuedTurnInput) -> Result<QueuedTurn> {
             )
             .optional()?;
         if let Some(existing) = existing {
-            if existing.input_hash == input.input_hash {
+            if existing.input_hash == input.input_hash
+                && existing.start_goal == input.start_goal
+                && existing.session_message_id == input.session_message_id
+            {
                 return Ok(existing);
             }
             return Err(anyhow!("IDEMPOTENCY_CONFLICT"));
         }
     }
     let tx = conn.unchecked_transaction()?;
+    if let Some(key) = &input.session_message_id {
+        if input.voice_origin.is_some()
+            || input.user_message_id.is_some()
+            || input.start_goal
+            || input.attachments.is_some()
+        {
+            return Err(anyhow!(
+                "INVALID_ARGUMENT: collaboration is a separate delivery"
+            ));
+        }
+        input.content = crate::session_collaboration::queue_content(db, &input.session_id, key)?;
+        let present: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM turn_queue WHERE session_id=?1 AND session_message_id=?2)",
+            params![input.session_id, key],
+            |r| r.get(0),
+        )?;
+        if present {
+            return Err(anyhow!("CONFLICT: delivery already has a queue entry"));
+        }
+    }
     let (count, max_position): (i64, i64) = tx.query_row(
         "SELECT COUNT(*), COALESCE(MAX(position), 0) FROM turn_queue WHERE session_id = ?1",
         params![input.session_id],
@@ -183,8 +222,8 @@ pub fn push(db: &Database, input: QueuedTurnInput) -> Result<QueuedTurn> {
         "INSERT INTO turn_queue (
             id, session_id, principal, idempotency_key, input_hash, content,
             attachments_json, permission_mode, position, created_at, session_message_id,
-            user_message_id, voice_origin_json
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            user_message_id, voice_origin_json, start_goal, permission_ceiling
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         params![
             id,
             input.session_id,
@@ -198,7 +237,9 @@ pub fn push(db: &Database, input: QueuedTurnInput) -> Result<QueuedTurn> {
             created_at,
             input.session_message_id,
             input.user_message_id,
-            voice_origin_json
+            voice_origin_json,
+            input.start_goal,
+            input.permission_ceiling
         ],
     )?;
     tx.commit()?;
@@ -209,11 +250,13 @@ pub fn push(db: &Database, input: QueuedTurnInput) -> Result<QueuedTurn> {
         idempotency_key: input.idempotency_key,
         input_hash: input.input_hash,
         content: input.content,
+        start_goal: input.start_goal,
         session_message_id: input.session_message_id,
         user_message_id: input.user_message_id,
         voice_origin: input.voice_origin,
         attachments: input.attachments,
         permission_mode: input.permission_mode,
+        permission_ceiling: input.permission_ceiling,
         position: max_position + 1,
         priority: None,
         created_at: ms_to_ts(created_at),
@@ -240,10 +283,13 @@ pub fn list(db: &Database, session_id: Option<&str>) -> Result<Vec<QueuedTurn>> 
 /// Remove one entry; `false` when it was not queued. Positions of the
 /// remaining entries keep their relative order.
 pub fn remove(db: &Database, id: &str) -> Result<bool> {
-    let removed = db
-        .conn()
-        .prepare_cached("DELETE FROM turn_queue WHERE id = ?1")?
-        .execute(params![id])?;
+    let tx = db.conn().unchecked_transaction()?;
+    let delivery = tx.query_row("SELECT session_id,session_message_id FROM turn_queue WHERE id=?1 AND session_message_id IS NOT NULL", [id],|r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
+    if let Some((session, key)) = delivery {
+        crate::session_collaboration::cancel_entry(db, &session, &key)?;
+    }
+    let removed = tx.execute("DELETE FROM turn_queue WHERE id=?1", [id])?;
+    tx.commit()?;
     Ok(removed > 0)
 }
 
@@ -387,7 +433,61 @@ mod tests {
             voice_origin: None,
             attachments: None,
             permission_mode: "ask".into(),
+            permission_ceiling: None,
+            start_goal: false,
         }
+    }
+
+    #[test]
+    fn a_permission_ceiling_survives_restart_and_is_validated() {
+        let (dir, db, session) = open_with_session();
+        let mut phone = input(&session, "from phone", Some("phone-key"));
+        phone.principal = "lan:device".into();
+        phone.permission_ceiling = Some("ask".into());
+        push(&db, phone).unwrap();
+        push(&db, input(&session, "from desktop", None)).unwrap();
+        let mut invalid = input(&session, "bad", None);
+        invalid.permission_ceiling = Some("inherit".into());
+        assert!(push(&db, invalid)
+            .unwrap_err()
+            .to_string()
+            .starts_with("INVALID_ARGUMENT"));
+        drop(db);
+        let db = Database::open_in_dir(dir.path()).unwrap();
+        let restored = list(&db, Some(&session)).unwrap();
+        assert_eq!(
+            restored
+                .iter()
+                .map(|entry| entry.permission_ceiling.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("ask"), None]
+        );
+        let json = serde_json::to_value(&restored[0]).unwrap();
+        assert_eq!(json["permissionCeiling"], "ask");
+        assert!(serde_json::to_value(&restored[1])
+            .unwrap()
+            .get("permissionCeiling")
+            .is_none());
+    }
+
+    #[test]
+    fn explicit_goal_identity_survives_restart_and_idempotency() {
+        let (dir, db, session) = open_with_session();
+        let mut goal = input(&session, "new objective", Some("goal-key"));
+        goal.start_goal = true;
+        let accepted = push(&db, goal.clone()).unwrap();
+        assert!(accepted.start_goal);
+        assert_eq!(push(&db, goal.clone()).unwrap().id, accepted.id);
+        goal.start_goal = false;
+        assert!(push(&db, goal)
+            .unwrap_err()
+            .to_string()
+            .contains("IDEMPOTENCY_CONFLICT"));
+        drop(db);
+        let db = Database::open_in_dir(dir.path()).unwrap();
+        let restored = list(&db, Some(&session)).unwrap();
+        assert_eq!(restored, vec![accepted]);
+        assert!(restored[0].start_goal);
     }
 
     #[test]
@@ -447,8 +547,13 @@ mod tests {
         let mut request = input(&session_id, "accepted voice request", Some("voice-request"));
         request.id = Some("voice-queue-entry".into());
         request.user_message_id = Some("voice-user-message".into());
-        request.session_message_id = Some("session-message".into());
         request.voice_origin = Some(origin.clone());
+        let mut mixed = request.clone();
+        mixed.session_message_id = Some("not-a-voice-receipt".into());
+        assert!(push(&db, mixed)
+            .unwrap_err()
+            .to_string()
+            .starts_with("INVALID_ARGUMENT"));
         let voice = push(&db, request.clone()).unwrap();
         let voice = prioritize(&db, &voice.id).unwrap().unwrap();
         drop(db);
@@ -461,10 +566,7 @@ mod tests {
             restored[0].user_message_id.as_deref(),
             Some("voice-user-message")
         );
-        assert_eq!(
-            restored[0].session_message_id.as_deref(),
-            Some("session-message")
-        );
+        assert!(restored[0].session_message_id.is_none());
         assert_eq!(restored[0].permission_mode, "ask");
         assert!(restored[1].voice_origin.is_none());
         assert!(restored[1].user_message_id.is_none());
@@ -532,11 +634,11 @@ mod tests {
         assert_eq!(entries[0].content, "existing");
         assert!(entries[0].user_message_id.is_none());
         assert!(entries[0].voice_origin.is_none());
-        let schema: i64 = db
+        let version: i64 = db
             .conn()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(schema, crate::db::SCHEMA_VERSION);
+        assert_eq!(version, crate::db::SCHEMA_VERSION);
     }
 
     #[test]

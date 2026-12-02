@@ -20,6 +20,8 @@ import {
 } from "../lib/sidebar-session-status";
 import {
   projectWorkspaceFromPath,
+  restoreSidebarPreferences,
+  sidebarPreferencesState,
   saveSidebarPreferences,
 } from "../lib/sidebar-preferences";
 import {
@@ -42,7 +44,6 @@ import {
 } from "./slices/work-panel-slice";
 import {
   createInitialState,
-  initialSidebarPreferences,
 } from "./slices/initial-state";
 import { createSessionSlice } from "./slices/session-slice";
 import { createQueueSlice } from "./slices/queue-slice";
@@ -64,7 +65,6 @@ import {
   type InteractionRuntime,
 } from "./runtime/interaction-runtime";
 import {
-  isDefaultSessionTitle,
   untitledTaskTitle,
 } from "../lib/session-title-utils";
 import { createInteractivePromptNotifier } from "./runtime/notification-runtime";
@@ -171,6 +171,7 @@ export const useAppStore = create<AppState>((set, get) => {
     rememberSessionCompactions,
     commitForkedSession,
     persistSessionAndSelect,
+    flushPendingSessionConfiguration,
   }),
 
   ...createQueueSlice({
@@ -183,6 +184,7 @@ export const useAppStore = create<AppState>((set, get) => {
     messageErrorFromUnknown,
     assistantErrorMessage,
     materializeDraftSession: materializeDraftSessionInternal,
+    flushPendingSessionConfiguration,
   }),
 
   ...createTranscriptSlice({
@@ -241,6 +243,11 @@ export const useAppStore = create<AppState>((set, get) => {
     const generation = ++bootstrapGeneration;
     let recoveredSettings: AppSettings | undefined;
     try {
+      const sidebar = await restoreSidebarPreferences({
+        read: api.getSidebarPreferences, write: api.setSidebarPreferences, listProjects: api.listProjects,
+      });
+      if (generation !== bootstrapGeneration) return;
+      if (sidebar) set(sidebarPreferencesState(sidebar));
       const settingsRequest = api.getSettings().then(async (settingsRaw) => {
         let settings = settingsRaw
           ? {

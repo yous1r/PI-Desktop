@@ -1,0 +1,68 @@
+diff --git a/views-src/src/lib/bridge.ts b/views-src/src/lib/bridge.ts
+--- a/views-src/src/lib/bridge.ts
++++ b/views-src/src/lib/bridge.ts
+@@ -10,6 +10,7 @@
+   invoke(channel: string, payload?: unknown): Promise<unknown>;
+   on(event: string, handler: (payload: unknown) => void): () => void;
+   capabilities?: { composerFileLines?: boolean };
++  startComposerFileDrag?: (payload: { workspace: string; path: string }) => boolean;
+ };
+ 
+ declare global {
+diff --git a/views-src/src/lib/roots.ts b/views-src/src/lib/roots.ts
+--- a/views-src/src/lib/roots.ts
++++ b/views-src/src/lib/roots.ts
+@@ -27,6 +27,7 @@
+   /** 组的全部 folder root，按组顺序、主根在前。 */
+   roots?: WorkspaceRoot[];
+   remote?: { path: string; readOnly: true };
++  executionContext?: { authority?: { kind: "local" | "remote" } };
+ };
+ 
+ /** 一个绝对路径落在某个 root 里时给出的那一份：基点 root 与它内部的相对路径。 */
+diff --git a/views-src/src/components/Tree.tsx b/views-src/src/components/Tree.tsx
+--- a/views-src/src/components/Tree.tsx
++++ b/views-src/src/components/Tree.tsx
+@@ -26,6 +26,7 @@
+   onOpen: (entry: FileEntry) => void;
+   onRefreshDir: (path: string) => void;
+   onMove?: (entry: FileEntry, targetDirectory: string) => void;
++  onComposerDrag?: (entry: FileEntry) => boolean;
+   onContextMenu: (event: React.MouseEvent, entry: FileEntry | null) => void;
+ };
+ 
+@@ -82,6 +83,7 @@
+   onOpen,
+   onRefreshDir,
+   onMove,
++  onComposerDrag,
+   onContextMenu,
+ }: Props) {
+   const listRef = useRef<HTMLDivElement | null>(null);
+@@ -262,7 +264,9 @@
+             onDragStart={(event) => {
+               if (!onMove || !movableEntry(entry)) { event.preventDefault(); return; }
+               const token = crypto.randomUUID();
+-              event.dataTransfer.effectAllowed = "move";
++              // A host-admitted file may be copied to Composer; the tree still only moves.
++              const composerDrag = event.nativeEvent.isTrusted && !entry.isDirectory && onComposerDrag?.(entry);
++              event.dataTransfer.effectAllowed = composerDrag ? "copyMove" : "move";
+               event.dataTransfer.setData(DRAG_TYPE, token);
+               setHighlight(null);
+               setDrag({ entry, rows, token });
+diff --git a/views-src/src/App.tsx b/views-src/src/App.tsx
+--- a/views-src/src/App.tsx
++++ b/views-src/src/App.tsx
+@@ -1424,6 +1424,12 @@
+                 <Tree
+                   key={activeRoot?.path}
+                   onMove={remoteReadOnly || saving ? undefined : moveEntry}
++                  onComposerDrag={root && activeRoot && !root.remote && root.executionContext?.authority?.kind !== "remote"
++                    ? (entry) => window.pluginBridge?.startComposerFileDrag?.({
++                        workspace: root.path,
++                        path: absoluteFullPath(entry.path, activeRoot),
++                      }) === true
++                    : undefined}
+                   directories={directories}
+                   expanded={expanded}
+                   selected={selected}

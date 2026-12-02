@@ -67,6 +67,8 @@ export function useComposerCompletions({
   cursor,
   composing,
   enabled,
+  agentsEnabled = false,
+  agentMode,
   referenceSessionId,
   fileReferencesRef,
   applyEditorDraft,
@@ -77,13 +79,16 @@ export function useComposerCompletions({
   cursor: number;
   composing: boolean;
   enabled: boolean;
+  /** Whether the `@` menu offers subagents (Agent mode only, ADR 0346). */
+  agentsEnabled?: boolean;
+  agentMode?: string;
   referenceSessionId: string;
   fileReferencesRef: RefObject<ComposerFileReference[]>;
   applyEditorDraft: (text: string, references: ComposerFileReference[], caret: number) => void;
-  handleInput: (source: string, caret: number) => string;
+  handleInput: (source: string, caret: number, composing?: boolean) => string;
   invalidateComposerTransforms: () => void;
 }) {
-  const host = useComposerAutocomplete({ value, cursor, composing, enabled });
+  const host = useComposerAutocomplete({ value, cursor, composing, enabled, agentsEnabled, agentMode });
   const { triggers } = useSyncExternalStore(
     slotRegistry.subscribe,
     slotRegistry.getSnapshot,
@@ -195,6 +200,21 @@ export function useComposerCompletions({
     const result = host.accept(index);
     if (!result) return;
     invalidateComposerTransforms();
+    const mention = result.mention;
+    if (mention) {
+      const token = nextChipToken();
+      // Slash completion leaves the caret after an editable argument separator.
+      const insert = mention.kind === "skill" ? `${token} ` : token;
+      applyEditorDraft(
+        result.value.slice(0, result.cursor) + insert + result.value.slice(result.cursor),
+        [
+          ...fileReferencesRef.current,
+          createFileReference(mention.id, mention.label, referenceSessionId, { kind: mention.kind, token }),
+        ],
+        result.cursor + insert.length,
+      );
+      return;
+    }
     // File accept strips the @ token (empty insert) and used to store a
     // token-less chip above the textarea. Inline chips only paint when a
     // sentinel is in the draft, so Enter looked like the reference vanished.
@@ -225,8 +245,8 @@ export function useComposerCompletions({
   };
 
   /** The draft's input handler, noting what the user typed. */
-  const handleTypedInput = (source: string, caret: number) => {
-    setTypedValue(handleInput(source, caret));
+  const handleTypedInput = (source: string, caret: number, composing = false) => {
+    setTypedValue(handleInput(source, caret, composing));
   };
 
   return { ac, acceptCompletion, handleInput: handleTypedInput };

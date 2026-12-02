@@ -4,8 +4,8 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { register } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 const data = await mkdtemp(join(tmpdir(), "pi-remote-plugin-data-"));
 process.env.PI_DESKTOP_DATA_DIR = data;

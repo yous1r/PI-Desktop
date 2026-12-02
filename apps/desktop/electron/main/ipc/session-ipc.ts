@@ -10,6 +10,7 @@ import {
   draftMatchesExisting,
   providerCreateInputFromDraft,
   isModelConfigImportSource,
+  isModeId,
   type ModelConfigImportDraft,
   type Mode,
   type SessionThinkingLevel,
@@ -39,6 +40,12 @@ type RuntimeSession = {
   thinkingLevel?: SessionThinkingLevel;
   [key: string]: unknown;
 };
+
+function nativeTurnRunning(session: RuntimeSession): boolean {
+  const capabilities = session.capabilities;
+  return typeof capabilities === "object" && capabilities !== null &&
+    (capabilities as { canStop?: unknown }).canStop === true;
+}
 
 let scannedImportSessions = new Map<string, ExternalSessionSummary>();
 let scannedModelConfigs = new Map<string, ModelConfigImportDraft>();
@@ -108,6 +115,10 @@ export type SessionIpcDependencies = {
   stripWinLongPrefix: (path: string) => string;
   /** Resolves the definition snapshot attached to a mode selection. */
   modeCatalog: Pick<ModeCatalogService, "snapshotFor">;
+  /** Includes active turn finalization after it leaves activeTurns. */
+  isSessionBusy?: (sessionId: string) => boolean;
+  /** Release what other surfaces keep for a deleted session (plugin view pages). */
+  onSessionDeleted?: (sessionId: string) => void;
 };
 
 export function registerSessionIpc({
@@ -127,6 +138,8 @@ export function registerSessionIpc({
   forgetTranscriptRewriteHistory,
   stripWinLongPrefix,
   modeCatalog,
+  isSessionBusy,
+  onSessionDeleted,
 }: SessionIpcDependencies): void {
   let host: HostProcess | null = null;
   let sidecar: AgentSidecar | null = null;
@@ -225,7 +238,15 @@ export function registerSessionIpc({
       : { sessions: [] as RuntimeSession[] };
     return {
       ...result,
-      runningSessionIds: [...activeTurns.keys()],
+      // Native Pi turns run in the sidecar and are absent from activeTurns; a
+      // reloaded renderer must still see them as running to offer Stop.
+      runningSessionIds: [
+        ...activeTurns.keys(),
+        ...native.sessions.flatMap((session) =>
+          typeof session.id === "string" && !activeTurns.has(session.id) && nativeTurnRunning(session)
+            ? [session.id]
+            : []),
+      ],
       sessions: [
         ...result.sessions.map((session) => ({
           ...enrichSession(session, providers, defaults),
@@ -238,14 +259,20 @@ export function registerSessionIpc({
   });
   handle(IPC.invoke.sessionCreate, async (input = {}) => {
     if (!host) throw new Error("host unavailable");
-    const capabilityPromise = sessionCapabilityContext();
-    const res = await host.call<{ session?: (RuntimeSession & { id?: string }) | null }>(
+    if (!input || typeof input !== "object" || Array.isArray(input) ||
+      (input.mode !== undefined && (typeof input.mode !== "string" || !isModeId(input.mode)))) {
+      throw Object.assign(new Error("Invalid session creation mode"), { errorCode: ErrorCodes.INVALID_ARGUMENT });
+    }
+    const currentHost = host;
+    const mode = input.mode ?? "agent";
+    const modeSnapshot = await modeCatalog.snapshotFor(mode);
+    const { providers, defaults } = await sessionCapabilityContext();
+    const res = await currentHost.call<{ session?: (RuntimeSession & { id?: string }) | null }>(
       "session.create",
-      input,
+      { ...input, mode, modeSnapshot },
     );
     logger.app("session", "info", "session created", { sessionId: res.session?.id });
     if (!res.session) return res;
-    const { providers, defaults } = await capabilityPromise;
     return { ...res, session: enrichSession(res.session, providers, defaults) };
   });
   handle(
@@ -376,6 +403,20 @@ export function registerSessionIpc({
     }
     return readSessionCollaboration(host, sidecar, sessionId);
   });
+  handle(IPC.invoke.sessionUsageCost, async (input?: { sessionId?: unknown }) => {
+    const sessionId = typeof input?.sessionId === "string" ? input.sessionId.trim() : "";
+    if (!sessionId || sessionId.length > 256) {
+      throw Object.assign(new Error("sessionId must be a non-empty string of at most 256 characters"), {
+        errorCode: ErrorCodes.INVALID_ARGUMENT,
+      });
+    }
+    // Imported native Pi sessions have no Desktop turn ledger to roll up.
+    if (sessionId.startsWith("native-pi:")) {
+      return { sessionId, turnCount: 0, requestCount: 0, providers: [] };
+    }
+    if (!host) throw new Error("host unavailable");
+    return host.call("session.usageCost", { sessionId });
+  });
   handle(IPC.invoke.sessionOpen, async (rawSessionId: string) => {
     if (!host) throw new Error("host unavailable");
     const sessionId = String(rawSessionId ?? "").trim();
@@ -404,22 +445,39 @@ export function registerSessionIpc({
         errorCode: ErrorCodes.INVALID_ARGUMENT,
       });
     }
-    if (!host) throw new Error("host unavailable");
     const currentHost = host;
-    const currentSidecar = sidecar;
+    if (!currentHost) throw new Error("host unavailable");
+    // Same contract as session.moveProject: hold the session operation while
+    // deleting so a queued prompt cannot begin a turn between the check and
+    // the host call. The running check happens only after acquiring — a
+    // prompt holding the operation registers its turn and releases it, and
+    // the delete must still refuse that turn (issue #2291).
     const releaseSessionOperation = await acquireSessionOperation(id);
     try {
-      // Keep the host record available while the old generation persists its terminal event.
+      if (activeTurns.has(id) || isSessionBusy?.(id)) {
+        throw Object.assign(new Error("Cannot delete a running session"), {
+          errorCode: ErrorCodes.AGENT_BUSY,
+        });
+      }
+      if (getHost() !== currentHost) throw new Error("session deletion Host changed");
+      const currentSidecar = getSidecar();
+      // Retire the idle runtime while its host record is still available to
+      // owner cleanup. The busy check above must precede this side effect.
       if (currentSidecar) {
         await currentSidecar.call("agent.disposeSession", { sessionId: id, reason: "session-close" })
           .catch((error: unknown) => logger.app("session", "warn", "session retirement failed", { sessionId: id, data: String(error) }));
         currentSidecar.clearProjectInstructionRoot(id);
         currentSidecar.clearVendorAuthBindings(id);
       }
+      if (getHost() !== currentHost) throw new Error("session deletion Host changed");
       const res = await currentHost.call("session.delete", { id });
-      await persistenceOutbox.dropSession(id);
-      forgetTranscriptRewriteHistory(id);
-      sessionProjects.delete(id);
+      try {
+        await persistenceOutbox.dropSession(id);
+      } finally {
+        forgetTranscriptRewriteHistory(id);
+        sessionProjects.delete(id);
+        onSessionDeleted?.(id);
+      }
       logger.app("session", "info", "session deleted", { sessionId: id });
       return res;
     } finally {
@@ -446,17 +504,20 @@ export function registerSessionIpc({
   });
   handle(
     IPC.invoke.sessionMoveProject,
-    async (input: { sessionId?: string; projectPath?: string } = {}) => {
+    async (input: { sessionId?: string; projectPath?: string | null } = {}) => {
       if (!host) throw new Error("host unavailable");
       const sessionId = String(input.sessionId ?? "").trim();
       rejectNativeMutation(sessionId, "project move");
-      const projectPath = String(input.projectPath ?? "").trim();
+      // An explicit `null` moves the session out of its project into the
+      // temporary group; a missing or blank path is still rejected.
+      const detach = input.projectPath === null;
+      const projectPath = detach ? null : String(input.projectPath ?? "").trim();
       if (!sessionId) {
         throw Object.assign(new Error("sessionId required"), {
           errorCode: ErrorCodes.INVALID_ARGUMENT,
         });
       }
-      if (!projectPath) {
+      if (!detach && !projectPath) {
         throw Object.assign(new Error("projectPath required"), {
           errorCode: ErrorCodes.INVALID_ARGUMENT,
         });
@@ -678,6 +739,7 @@ export function registerSessionIpc({
         { id, ...config, ...(modeSnapshot ? { modeSnapshot } : {}) },
       );
       if (!result.session) return result;
+      await sidecar?.call("agent.invalidateCacheWarming", { sessionId: id }).catch(() => undefined);
       const { providers, defaults } = await sessionCapabilityContext();
       const session = enrichSession(result.session, providers, defaults);
       if (

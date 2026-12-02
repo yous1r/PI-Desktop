@@ -64,6 +64,7 @@ export function createEventPersistence({
 }: EventPersistenceDependencies): {
   subagentTagged: (message: UiMessage, envelope: AgentEventEnvelope) => UiMessage;
   persistAgentEvent: (envelope: AgentEventEnvelope) => UiMessage | undefined;
+  persistInterruptionMessage: (sessionId: string, turnId: string, message: UiMessage) => Promise<void>;
   beginTranscriptRewrite: (sessionId: string) => {
     commit: () => void;
     rollback: () => void;
@@ -83,6 +84,28 @@ export function createEventPersistence({
     while (pendingWrites.size > 0) {
       await Promise.allSettled([...pendingWrites]);
     }
+  }
+
+  async function persistInterruptionMessage(sessionId: string, turnId: string, message: UiMessage): Promise<void> {
+    inflightSnapshots.delete(sessionId);
+    completionNoticeTurns.delete(turnId);
+    const host = runtimeState.host;
+    if (host?.isAvailable()) {
+      try {
+        // A queued prompt appends directly to the Host, so the crash card
+        // needs its own acknowledgement before turn finalization releases it.
+        await host.call("session.appendMessage", { sessionId, turnId, message });
+        return;
+      } catch (error) {
+        logger.app("persistence", "warn", "interruption message append failed", {
+          sessionId, data: String(error),
+        });
+      }
+    }
+    await persistenceOutbox.enqueue({
+      key: `message:${sessionId}:${message.id}`,
+      sessionId, turnId, message,
+    }, () => runtimeState.host);
   }
 
   function beginTranscriptRewrite(sessionId: string) {
@@ -342,8 +365,10 @@ function persistAgentEvent(envelope: AgentEventEnvelope): UiMessage | undefined 
     }
     // Empty assistant bubbles are dropped by default so provider retries do
     // not grow the transcript. Keep structured failures and tool-call rows
-    // durable, plus rows reserved by accepted steering and the first completed
-    // reply to a Host-verified completion notice (D446), tracked by turn ID.
+    // durable, plus rows reserved by accepted steering, the first completed
+    // reply to a Host-verified completion notice (D446), tracked by turn ID,
+    // and call-only replies whose function calls carry provider signatures
+    // that a rebuilt runtime must replay (#1972).
     const empty =
       !(event.message.content || "").trim() &&
       !(event.message.thinking || "").trim();
@@ -356,7 +381,10 @@ function persistAgentEvent(envelope: AgentEventEnvelope): UiMessage | undefined 
       event.message.status === "complete" &&
       messageTurnId !== undefined &&
       completionNoticeTurns.delete(messageTurnId);
-    if (empty && !carriesTool && !event.message.error && !reservedForSteering && !isCompletionNoticeReply) {
+    if (
+      empty && !carriesTool && !event.message.error && !reservedForSteering &&
+      !isCompletionNoticeReply && !event.message.providerReplay
+    ) {
       return;
     }
     void persistenceOutbox
@@ -444,5 +472,5 @@ function persistAgentEvent(envelope: AgentEventEnvelope): UiMessage | undefined 
     return message;
   }
 }
-  return { subagentTagged, persistAgentEvent, beginTranscriptRewrite, flush };
+  return { subagentTagged, persistAgentEvent, persistInterruptionMessage, beginTranscriptRewrite, flush };
 }

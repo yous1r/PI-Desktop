@@ -6,7 +6,7 @@ import { loadStyles } from "./helpers/styles.mjs";
 
 const activityGroupSource = await readTranscriptModule("ActivityGroup.tsx");
 const activityItemsSource = await readTranscriptModule("ActivityItems.tsx");
-const assistantTurnSource = await readTranscriptModule("AssistantTurn.tsx");
+const assistantTurnSource = await readTranscriptModule("AssistantTurnBody.tsx");
 const thinkingRowSource = await readTranscriptModule("shared.tsx");
 const shimmerSource = await readFile(
   new URL("../src/features/chat/transcript/TextShimmer.tsx", import.meta.url),
@@ -33,9 +33,9 @@ test("command-first and fully-folded use distinct process segmentation", () => {
   assert.match(turnProcessSource, /isStandaloneRunActivity\(item\)/);
 });
 
-test("thinking rows expand by default in every transcript display mode", () => {
+test("reasoning rows start open only while they are still streaming", () => {
   assert.doesNotMatch(activityGroupSource, /thinkingDefaultOpen/);
-  assert.match(activityItemsSource, /<ThinkingRow[\s\S]*?\n\s*autoOpen\n/);
+  assert.match(activityItemsSource, /<ThinkingRow[\s\S]*?\n\s*autoOpen=\{thinkingRowStartsOpen\(/);
 });
 
 test("thinking collapsed state uses the whole-run TextShimmer, not a spinner", () => {

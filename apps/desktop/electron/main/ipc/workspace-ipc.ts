@@ -1,3 +1,7 @@
+import { clipboard } from "electron";
+import { registerSidebarPreferencesIpc } from "./sidebar-preferences-ipc";
+import { readComposerClipboardDirectories } from "../composer-clipboard-directories";
+import { pasteComposerClipboardFiles } from "../composer-file-references";
 import { BrowserWindow, dialog, shell, type OpenDialogOptions } from "electron";
 import { dirname } from "node:path";
 import { homedir } from "node:os";
@@ -36,10 +40,13 @@ import {
   listDir,
   readOpenableFile,
   readOpenableImage,
+  readUserOpenableFile,
   resolveRealOpenablePath,
+  resolveUserOpenablePath,
 } from "@pi-desktop/host-runtime";
+import { openReviewedFile } from "../reviewed-file-open";
 import { openableMp4Path } from "../open-attachment-video";
-import { isChatRefOutsideRoots, resolveChatFileRef } from "../chat-ref-resolve";
+import { isChatRefOutsideRoots, resolveChatFileRef, resolveExternalChatRef } from "../chat-ref-resolve";
 import { rebaseWorktreeRef, type WorktreeRefContext } from "../worktree-ref";
 import { getWorkspaceFileIndex, searchWorkspaceFiles } from "../fs-index";
 import {
@@ -91,6 +98,8 @@ export type WorkspaceIpcDependencies = {
   recordPastedClipboardFiles: (files: ComposerPasteFile[]) => void;
   currentWorkspacePath: () => string | null;
   setCurrentWorkspacePath: (path: string | null) => void;
+  /** Release what other surfaces keep for a removed project (plugin view pages). */
+  onProjectRemoved?: (projectPath: string) => void;
   withGitBranch: (workspace: WorkspaceRecord | null) => Promise<unknown>;
   stripWinLongPrefix: (path: string) => string;
 };
@@ -110,6 +119,7 @@ export function registerWorkspaceIpc({
   setCurrentWorkspacePath,
   withGitBranch,
   stripWinLongPrefix,
+  onProjectRemoved,
 }: WorkspaceIpcDependencies): void {
   let host: HostProcess | null = null;
   const handle = (channel: string, fn: (...args: any[]) => Promise<any>) => {
@@ -129,7 +139,11 @@ export function registerWorkspaceIpc({
       return fn(event, ...args);
     });
   };
+  const invalidateCacheWarming = async () => {
+    await getSidecar()?.call("agent.invalidateCacheWarming", { all: true }).catch(() => undefined);
+  };
   const assertMainWindowSender = registrar.assertMainWindowSender;
+  registerSidebarPreferencesIpc({ registrar, dataDir });
   let composerPickerActive = false;
   let projectPickerActive = false;
 
@@ -284,6 +298,7 @@ export function registerWorkspaceIpc({
         name,
         folders: safeFolders,
       });
+      await invalidateCacheWarming();
       void refreshProjectGroups(host);
       return created;
     },
@@ -315,6 +330,7 @@ export function registerWorkspaceIpc({
           folders,
           ...(primary ? { primary } : {}),
         });
+        await invalidateCacheWarming();
         void refreshProjectGroups(host);
         return result;
       }
@@ -343,6 +359,7 @@ export function registerWorkspaceIpc({
         folders: safeFolders,
         ...(safePrimary ? { primary: safePrimary } : {}),
       });
+      await invalidateCacheWarming();
       void refreshProjectGroups(host);
       return updated;
     },
@@ -359,6 +376,7 @@ export function registerWorkspaceIpc({
         });
       }
       const renamed = await host.call("project.group.rename", { groupId, name });
+      await invalidateCacheWarming();
       void refreshProjectGroups(host);
       return renamed;
     },
@@ -377,10 +395,9 @@ export function registerWorkspaceIpc({
       if (!groupId || !Array.isArray(input.entries)) {
         throw new Error("project group id and entries required");
       }
-      return host.call("project.group.memory.set", {
-        groupId,
-        entries: input.entries,
-      });
+      const result = await host.call("project.group.memory.set", { groupId, entries: input.entries });
+      await invalidateCacheWarming();
+      return result;
     },
   );
   handle(
@@ -399,7 +416,9 @@ export function registerWorkspaceIpc({
       const groupId = typeof input.groupId === "string" ? input.groupId.trim() : "";
       const content = typeof input.content === "string" ? input.content : "";
       if (!groupId) throw new Error("project group id required");
-      return host.call("project.group.instructions.set", { groupId, content });
+      const result = await host.call("project.group.instructions.set", { groupId, content });
+      await invalidateCacheWarming();
+      return result;
     },
   );
   handle(IPC.invoke.projectOpenFolder, async (path: string) => {
@@ -529,6 +548,7 @@ export function registerWorkspaceIpc({
       path: projectPath,
     })) as { removed?: boolean; sessionsRemoved?: number };
     const removed = Boolean(result?.removed);
+    if (removed) onProjectRemoved?.(projectPath);
     const workspacePath = currentWorkspacePath();
     if (removed && workspacePath && (workspacePath.startsWith("remote-project:") ? workspacePath : resolve(workspacePath)) === projectPath) {
       // Leaving the host bound to a deleted project would re-create it on boot.
@@ -559,14 +579,14 @@ export function registerWorkspaceIpc({
     } = {}) => {
       const projectPath = await managedProjectPath(input.projectPath);
       if (!host) throw new Error("host unavailable");
-      if (Array.isArray(input.entries)) {
-        return host.call("project.memory.set", {
-          path: projectPath,
-          entries: input.entries,
-        });
-      }
-      const content = typeof input.content === "string" ? input.content : "";
-      return host.call("project.memory.set", { path: projectPath, content });
+      const result = await host.call("project.memory.set", {
+        path: projectPath,
+        ...(Array.isArray(input.entries)
+          ? { entries: input.entries }
+          : { content: typeof input.content === "string" ? input.content : "" }),
+      });
+      await invalidateCacheWarming();
+      return result;
     },
   );
 
@@ -589,8 +609,9 @@ export function registerWorkspaceIpc({
     IPC.invoke.composerImportFiles,
     async (
       event,
-      input: { sessionId?: unknown; token?: unknown } = {},
+      input: { sessionId?: unknown; token?: unknown; reference?: unknown } = {},
     ) => {
+      assertMainWindowSender(event);
       if (!host) throw new Error("host unavailable");
       const sessionId =
         typeof input.sessionId === "string" ? input.sessionId.trim() : "";
@@ -599,8 +620,8 @@ export function registerWorkspaceIpc({
           errorCode: ErrorCodes.INVALID_ARGUMENT,
         });
       }
-      const session = (await host.call("session.get", { id: sessionId })) as {
-        session?: unknown;
+      const session = (await host.call("session.get", { id: sessionId, messageLimit: 1 })) as {
+        session?: { projectPath?: string; remoteWorkspace?: unknown };
       };
       if (!session.session) {
         throw Object.assign(new Error("session not found"), {
@@ -608,6 +629,10 @@ export function registerWorkspaceIpc({
         });
       }
       const paths = consumeComposerPickerSelection(input.token, event.sender.id);
+      if (input.reference === true) {
+        const localProject = session.session.remoteWorkspace ? undefined : session.session.projectPath;
+        return { files: await pasteComposerClipboardFiles(dataDir, sessionId, localProject, paths) };
+      }
       return {
         files: await importComposerFiles(
           dataDir,
@@ -632,7 +657,12 @@ export function registerWorkspaceIpc({
     },
   );
 
-  handleWithEvent(
+  handleWithEvent(IPC.invoke.composerReadClipboardDirectories, async (event) => {
+  assertMainWindowSender(event);
+  return readComposerClipboardDirectories(clipboard, paths => rememberComposerPickerSelection(paths, event.sender.id));
+});
+
+handleWithEvent(
     IPC.invoke.composerPasteFiles,
     async (event, input: { sessionId?: unknown; files?: unknown } = {}) => {
       assertMainWindowSender(event);
@@ -644,7 +674,7 @@ export function registerWorkspaceIpc({
           errorCode: ErrorCodes.INVALID_ARGUMENT,
         });
       }
-      const session = (await host.call("session.get", { id: sessionId })) as {
+      const session = (await host.call("session.get", { id: sessionId, messageLimit: 1 })) as {
         session?: unknown;
       };
       if (!session.session) {
@@ -686,6 +716,17 @@ export function registerWorkspaceIpc({
     }
     return collectWorkspaceDiff(cwd);
   });
+  for (const [channel, method] of [
+    [IPC.invoke.workspaceReviewTurns, "review.turns"],
+    [IPC.invoke.workspaceReviewChanges, "review.changes"],
+    [IPC.invoke.workspaceReviewContext, "review.context"],
+    [IPC.invoke.sessionContextFiles, "review.sessionFiles"],
+  ] as const) {
+    handle(channel, async (input: unknown) => {
+      if (!host) throw new Error("host unavailable");
+      return host.call(method, input);
+    });
+  }
   handle(
     IPC.invoke.workspaceReviewRollback,
     async (input: { sessionId: string; snapshotId: string }) => {
@@ -693,6 +734,23 @@ export function registerWorkspaceIpc({
       return host.call("review.rollback", input);
     },
   );
+
+  handle(IPC.invoke.workspaceReviewRollbackFile, async (input: unknown) => {
+    if (!host) throw new Error("host unavailable");
+    return host.call("review.rollbackFile", input);
+  });
+  handleWithEvent(IPC.invoke.workspaceReviewOpenFile, async (event, input: unknown) => {
+    assertMainWindowSender(event);
+    const owner = getHost();
+    if (!owner) throw new Error("host unavailable");
+    return openReviewedFile(input, {
+      target: (sessionId, snapshotId) => owner.call<{ path: string }>("review.fileTarget", { sessionId, snapshotId }),
+      isCurrent: () => getHost() === owner,
+      stripPrefix: stripWinLongPrefix,
+      openPath: path => shell.openPath(path),
+      reveal: path => shell.showItemInFolder(path),
+    });
+  });
 
   handle(
     IPC.invoke.statsGetTokenUsageHistory,
@@ -930,7 +988,7 @@ export function registerWorkspaceIpc({
           throw error;
         }
       }
-      return readOpenableFile(
+      return readUserOpenableFile(
         requested,
         workspaceRoot,
         await fsExtraRoots(workspaceRoot),
@@ -959,8 +1017,18 @@ export function registerWorkspaceIpc({
     },
   );
 
-  handle(IPC.invoke.fsReveal, async (input: { path?: string; sessionId?: string } = {}) => {
+  handleWithEvent(IPC.invoke.fsReveal, async (event, input: { path?: string; sessionId?: string; directory?: boolean } = {}) => {
+    if (input.directory === true) assertMainWindowSender(event);
     const remote = await remoteFileWorkspace(input.sessionId);
+    if (input.directory === true) {
+      if (remote || !input.sessionId || typeof input.path !== "string" || !isAbsolute(input.path)) {
+        throw new Error("A local session and an absolute directory path are required");
+      }
+      const directory = await realpath(input.path);
+      if (!(await stat(directory)).isDirectory()) throw new Error("Path is not a directory");
+      shell.showItemInFolder(stripWinLongPrefix(directory));
+      return { ok: true };
+    }
     if (remote && !(await isLocalStoredFile(String(input.path ?? "")))) throw Object.assign(new Error("remote paths cannot be revealed on this computer"), { errorCode: ErrorCodes.INVALID_ARGUMENT });
     const requested = String(input.path ?? "").trim();
     let workspaceRoot: string | null = null;
@@ -971,7 +1039,7 @@ export function registerWorkspaceIpc({
         throw error;
       }
     }
-    const target = await resolveRealOpenablePath(
+    const target = await resolveUserOpenablePath(
       requested,
       workspaceRoot,
       await fsExtraRoots(workspaceRoot),
@@ -990,7 +1058,7 @@ export function registerWorkspaceIpc({
     if (remote && !(await isLocalStoredFile(String(input.path ?? "")))) throw Object.assign(new Error("remote paths cannot be opened on this computer"), { errorCode: ErrorCodes.INVALID_ARGUMENT });
     const workspaceRoot = await optionalWorkspaceRoot(input.sessionId);
     const requested = String(input.path ?? "").trim();
-    const target = await resolveRealOpenablePath(
+    const target = await resolveUserOpenablePath(
       requested,
       workspaceRoot,
       await fsExtraRoots(workspaceRoot),
@@ -1039,7 +1107,7 @@ export function registerWorkspaceIpc({
   handle(
     IPC.invoke.fsResolveRef,
     async (
-      input: { ref?: string; sessionId?: string } = {},
+      input: { ref?: string; sessionId?: string; allowDirectory?: boolean } = {},
     ): Promise<FsChatRefResolveResult> => {
       const rawRef = String(input.ref ?? "").trim();
       if (!rawRef) return { match: null };
@@ -1074,9 +1142,17 @@ export function registerWorkspaceIpc({
         attachments: join(dataDir, "attachments"),
       };
       if (await isChatRefOutsideRoots(ref, roots)) {
-        return { match: null, reason: "outside-allowed-roots" };
+        // An exact absolute path outside the managed roots opens when it names
+        // an existing regular file (ADR 0339). Directories outside the roots
+        // stay unreachable: the remote transport has no allowDirectory flag
+        // either, so local and remote keep the same file-only contract there.
+        return resolveExternalChatRef(ref);
       }
-      return { match: await resolveChatFileRef(ref, roots) };
+      return {
+        match: await resolveChatFileRef(ref, roots, {
+          allowDirectory: input.allowDirectory === true,
+        }),
+      };
     },
   );
 

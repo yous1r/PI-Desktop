@@ -1,11 +1,16 @@
+import { backgroundContinuationOrigin, backgroundCompletionMessage } from "../runtime/background-continuations";
 import { expandMcpInvocation } from "../composer-mcp";
-import { IPC, ErrorCodes, compactionRecordId, findSkillMentions, isGlobalPermissionMode, isRpcTimeoutError, type AgentEventEnvelope, type AgentPromptRequest, type AgentSteerRequest, type UiMessage, type AgentQueuePushRequest, type AgentStopRequest, type AgentStopSubagentsRequest, type AskToolResolution, type GlobalPermissionMode, type MessageUsage, type PendingInteractiveRequests, type PlanExecutionFinishStatus, type PlanResolutionResult, type PlanResolveRequest, type VoiceOrigin } from "@pi-desktop/shared";
+import { IPC, ErrorCodes, compactionRecordId, composeMentionPrompt, findSkillMentions, isGlobalPermissionMode, isRpcTimeoutError, type AgentEventEnvelope, type AgentPromptRequest, type AgentSteerRequest, type UiMessage, type AgentQueuePushRequest, type AgentStopRequest, type AgentStopSubagentsRequest, type AskToolResolution, type GlobalPermissionMode, type MessageUsage, type PendingInteractiveRequests, type PlanExecutionFinishStatus, type PlanResolutionResult, type PlanResolveRequest, type VoiceOrigin } from "@pi-desktop/shared";
+import { modePermissionFor } from "@pi-desktop/shared";
 import type { FinishTurn } from "../runtime/plans";
 import { modeContinuationOrigin, type ModeRunCoordinator, type PreparedModeTurn } from "../runtime/mode-runs";
+import { toSidecarModeDefinition } from "../runtime/mode-sidecar-definition";
+import { goalPromptMode, goalStartRequested } from "../runtime/goal-start";
 import { expandSlashInvocation, visionFromModelConfig, type ComposerTemplate } from "@pi-desktop/agent-runtime";
 import { appendPromptFallbackPaths, durableUserMessageId, preparePromptAttachments, type PreparedPromptAttachment } from "../prompt-attachments";
 import { resolveSessionReferences } from "../session-references";
-import { executionFromResponse, resolveSessionMessageInput } from "@pi-desktop/host-runtime";
+import { resolvePromptAgentMentions } from "../agent-mentions";
+import { PERMISSION_CEILING_UNAVAILABLE, assertTurnCeilingRecorded, executionFromResponse, isPermissionCeiling, resolveSessionMessageInput, sessionMessageIdForPrompt, turnCeilingParams, type TurnClaim } from "@pi-desktop/host-runtime";
 import type { AgentExtensionBridge } from "../agent-extensions";
 import type { AgentHostBridge } from "../agent-host-bridge";
 import type { AgentSidecar } from "../agent-sidecar";
@@ -14,6 +19,8 @@ import type { Logger } from "../logger";
 import type { PersistenceOutbox } from "../persistence-outbox";
 import type { ComposerCommandService } from "./composer-ipc";
 import type { IpcRegistrar } from "./types";
+import { isAutomationRequest } from "../runtime/user-message-provenance";
+import type { PluginSessionUserMessagePersisted } from "@pi-desktop/plugin-sdk";
 
 export type AgentIpcDependencies = {
   registrar: IpcRegistrar;
@@ -28,6 +35,8 @@ export type AgentIpcDependencies = {
   activeTurns: Map<string, string>;
   completionNoticeTurns: Set<string>;
   recordTurnStart: (sessionId: string, turnId: string) => void;
+  observePersistedUserMessage?: (input: PluginSessionUserMessagePersisted) => void;
+  scheduledRunsBySession?: ReadonlyMap<string, string>;
   /** Whether the named turn can still start or steer host work. */
   isTurnDispatchable: (sessionId: string, turnId: string | null | undefined) => boolean;
   activeTurnUsages: Map<string, MessageUsage>;
@@ -51,7 +60,7 @@ export type AgentIpcDependencies = {
   composerCommandService: Pick<ComposerCommandService, "buildComposerCommands">;
   loadComposerTemplatesCached: (root: string | null) => Promise<ComposerTemplate[]>;
   /** Staged mode runs: claim before the sidecar starts a turn (ADR mode-definitions). */
-  modeRuns: Pick<ModeRunCoordinator, "canContinue" | "prepareTurn" | "abandonTurn">;
+  modeRuns: Pick<ModeRunCoordinator, "definitionForPrompt" | "canContinue" | "prepareTurn" | "abandonTurn" | "replaceGoal" | "resetGoalInput">;
 };
 
 function rejectNativeAgentOperation(sessionId: string): void {
@@ -93,6 +102,8 @@ export function registerAgentIpc({
   activeTurns,
   completionNoticeTurns,
   recordTurnStart,
+  observePersistedUserMessage,
+  scheduledRunsBySession,
   isTurnDispatchable,
   activeTurnUsages,
   approvedExecutionIdsBySession,
@@ -111,6 +122,11 @@ export function registerAgentIpc({
   loadComposerTemplatesCached,
   modeRuns,
 }: AgentIpcDependencies): void {
+  // Sessions with a manual compaction request in flight. The session
+  // operation is released before the sidecar call so Stop stays live; this
+  // mark is what keeps a queued prompt from starting against a compacting
+  // runtime (issue #2289).
+  const compactingSessions = new Set<string>();
   let host: HostProcess | null = null;
   let sidecar: AgentSidecar | null = null;
   let agentHostBridge: AgentHostBridge | null = null;
@@ -180,29 +196,57 @@ export function registerAgentIpc({
       sessionId: req.sessionId, expectedTurnId: req.expectedTurnId, message,
       content: appendPromptFallbackPaths(steerContent, prepared),
       ...(mcpExpansion ? { mcpServerIds: mcpExpansion.mcpServerIds, mcpToolNames: mcpExpansion.mcpToolNames } : {}),
-      attachments: prepared.filter((attachment) => attachment.inlineData).map((attachment) => ({
+      attachments: prepared.filter((attachment) => attachment.inlineData || attachment.message.lineRange).map((attachment) => ({
         path: attachment.message.ref, name: attachment.message.name, kind: attachment.message.kind,
         mimeType: attachment.message.mimeType, size: attachment.message.size, data: attachment.inlineData,
+        ...(attachment.message.lineRange ? { lineRange: attachment.message.lineRange } : {}),
         ...(attachment.message.inlinePath ? { inlinePath: attachment.message.inlinePath } : {}),
       })),
     });
   });
 
+  async function queueGoal(request: AgentQueuePushRequest) {
+    if (!agentHostBridge) throw new Error("agent host unavailable");
+    await modeRuns.definitionForPrompt("goal");
+    return agentHostBridge.queue.push(request, async () => {
+      await modeRuns.replaceGoal(request.sessionId);
+      await modeRuns.resetGoalInput(request.sessionId);
+    });
+  }
+
   handle(IPC.invoke.agentPrompt, async (req: AgentPromptRequest) => {
+    const host = getHost();
+    const sidecar = getSidecar();
     // Set only on an in-process request built by the Agent Host bridge for a
     // Host-started mode run turn; a renderer or plugin request never has it.
     const modeOrigin = modeContinuationOrigin(req);
+    const background = backgroundContinuationOrigin(req);
+    const sessionMessageId = sessionMessageIdForPrompt(req);
+    const startGoal = goalStartRequested(req);
     if (!sidecar) throw new Error("sidecar unavailable");
     const voiceOrigin = parseVoiceOrigin(req.voiceOrigin);
+    // The per-turn ceiling (spec §7.3) only ever narrows, and only host-core
+    // can enforce it. A malformed one, or one on a path host-core does not
+    // authorize, refuses the prompt instead of running under the stored mode.
+    if (req.permissionMode !== undefined && !isPermissionCeiling(req.permissionMode)) {
+      throw Object.assign(new Error("Invalid per-turn permission ceiling"), { errorCode: ErrorCodes.INVALID_ARGUMENT });
+    }
+    const permissionCeiling = req.permissionMode;
     if (req.sessionId.startsWith("native-pi:")) {
+      if (startGoal) rejectNativeAgentOperation(req.sessionId);
+      if (permissionCeiling) {
+        throw Object.assign(new Error("Native Pi sessions cannot enforce a per-turn permission ceiling"), {
+          errorCode: PERMISSION_CEILING_UNAVAILABLE,
+        });
+      }
       // Desktop-managed MCP servers are not installed in native Pi sessions.
-      if (/^\/mcp:\S/.test(req.content)) expandMcpInvocation(req.content, []);
+      if (!sessionMessageId && /^\/mcp:\S/.test(req.content)) expandMcpInvocation(req.content, []);
       if (voiceOrigin) {
         throw Object.assign(new Error("Live Voice work is unsupported for native Pi sessions"), {
           errorCode: "NATIVE_PI_UNSUPPORTED",
         });
       }
-      if (req.sessionMessageId || req.truncateFromMessageId || req.truncateBefore !== undefined || req.attachments?.length) {
+      if (sessionMessageId || req.truncateFromMessageId || req.truncateBefore !== undefined || req.attachments?.length) {
         throw Object.assign(new Error("Native Pi continuation currently supports text prompts only"), {
           errorCode: ErrorCodes.INVALID_ARGUMENT,
         });
@@ -215,9 +259,29 @@ export function registerAgentIpc({
       });
     }
     if (!host) throw new Error("host unavailable");
+    if (background && background.host !== host) throw new Error("Background continuation belongs to an expired Host");
+    if (startGoal && activeTurns.has(req.sessionId)) {
+      // Re-queueing under the Desktop principal would drop the ceiling.
+      if (permissionCeiling) {
+        throw Object.assign(new Error("Session already has an active turn"), { errorCode: ErrorCodes.AGENT_BUSY });
+      }
+      const entry = await queueGoal({ ...req, userMessageId: req.messageId });
+      return { accepted: true, turnId: entry.id };
+    }
     const releaseSessionOperation = await acquireSessionOperation(req.sessionId);
     try {
-    const sessionMessage = await resolveSessionMessageInput(host, req);
+    // The mark is added while the compaction still holds the operation and
+    // cleared only when the sidecar call settles, so a prompt that acquires
+    // the operation after a compaction started always sees it here — checking
+    // before the acquire would race the compaction's own setup window.
+    if (compactingSessions.has(req.sessionId)) {
+      throw Object.assign(new Error("Session is compacting"), {
+        errorCode: ErrorCodes.AGENT_BUSY,
+      });
+    }
+    if (background && (getHost() !== host || getSidecar() !== sidecar)) {
+      throw new Error("Background continuation admission expired");
+    }
     // Install the renderer's prompt-time snapshot before any asynchronous
     // setup. This closes the gap where a fast completion could beat the
     // effect that reports the active chat session. Missing or mismatched
@@ -244,9 +308,12 @@ export function registerAgentIpc({
         errorCode: ErrorCodes.NOT_FOUND,
       });
     }
+    if (background && (session.mode !== "agent" || settings.backgroundJobContinuationEnabled !== true || session.remoteWorkspace)) {
+      throw Object.assign(new Error("Background continuation is no longer allowed"), { errorCode: "PERMISSION_DENIED" });
+    }
     // Validate explicit MCP selection before a turn or history replacement.
     // Use the session's project, never the currently focused renderer project.
-    const mcpExpansion = !sessionMessage && /^\/mcp:\S/.test(req.content)
+    const mcpExpansion = !sessionMessageId && /^\/mcp:\S/.test(req.content)
       ? expandMcpInvocation(
           req.content,
           await composerCommandService.buildComposerCommands(
@@ -267,6 +334,7 @@ export function registerAgentIpc({
       req.truncateBefore >= 0
         ? Math.floor(req.truncateBefore)
         : undefined;
+    let revisionMeta: { rootUserId: string; revisionCount: number; activeRevision: number } | undefined;
     if (truncateFromMessageId || truncateBefore !== undefined) {
       cancelSessionTools(req.sessionId, "Session turn was replaced");
       // Host-owned cut: the kept prefix never crosses the JSON-RPC pipe
@@ -308,7 +376,7 @@ export function registerAgentIpc({
           typeof revision.revisionCount === "number" &&
           typeof revision.activeRevision === "number"
         ) {
-          (req as any).__revisionMeta = {
+          revisionMeta = {
             rootUserId: revision.rootUserId,
             revisionCount: revision.revisionCount,
             activeRevision: revision.activeRevision,
@@ -342,12 +410,13 @@ export function registerAgentIpc({
     );
     sidecar.setProjectInstructionRoot(req.sessionId, launch.workspaceRoot ?? launch.projectPath);
 
-    // Open a durable turn row, then persist the user message under it.
-    const turn = await host.call<{ turnId?: string }>("session.beginTurn", {
+    // beginTurn atomically claims the stable queue key and freezes its surviving receipts.
+    const turn = await host.call<TurnClaim>("session.beginTurn", {
       sessionId: req.sessionId,
       providerId: launch.providerId,
       modelId: launch.modelId,
-      ...(sessionMessage ? { sessionMessageId: sessionMessage.origin.messageId } : {}),
+      ...(sessionMessageId ? { sessionMessageId } : {}),
+      ...turnCeilingParams(permissionCeiling),
     });
     const durableTurnId = String(turn?.turnId ?? "").trim();
     if (!durableTurnId) {
@@ -356,18 +425,30 @@ export function registerAgentIpc({
     activeTurns.set(req.sessionId, durableTurnId);
     recordTurnStart(req.sessionId, durableTurnId);
     activeTurnUsages.delete(req.sessionId);
+    let sessionMessage: TurnClaim["sessionMessage"];
+    try {
+      assertTurnCeilingRecorded(permissionCeiling, turn, sessionMessageId !== undefined);
+      sessionMessage = resolveSessionMessageInput(req.sessionId, sessionMessageId, turn);
+    } catch (error) {
+      await finishTurn(req.sessionId, "error", (error as { errorCode?: string })?.errorCode, { turnId: durableTurnId });
+      throw error;
+    }
 
     // A staged mode claims its run for this durable turn before anything runs;
     // the sidecar then executes the run's own definition snapshot.
+    const promptMode = goalPromptMode(launch.sidecarParams.mode ?? "agent", req.startGoal);
     let preparedMode: PreparedModeTurn | undefined;
+    let modeDefinition: PreparedModeTurn["definition"] | undefined;
     try {
       preparedMode = await modeRuns.prepareTurn({
         sessionId: req.sessionId,
         turnId: durableTurnId,
         sessionMode: typeof session.mode === "string" ? session.mode : "agent",
-        content: req.content,
+        content: sessionMessage?.content ?? req.content,
         origin: modeOrigin ?? "user",
+        startGoal: req.startGoal,
       });
+      modeDefinition = preparedMode?.definition ?? await modeRuns.definitionForPrompt(promptMode);
     } catch (error) {
       await finishTurn(req.sessionId, modeOrigin ? "aborted" : "error", (error as any)?.errorCode, {
         turnId: durableTurnId,
@@ -380,52 +461,68 @@ export function registerAgentIpc({
     // as `command` for transcript display. Skill aliases are converted into a
     // short model instruction that makes the existing Skill tool call
     // explicit, while the typed form remains the visible transcript chip.
+    // `@agent` mentions (ADR 0346) take the same shape with the `Task` tool.
     // Builtin/plugin slash aliases never reach this channel, and unknown
     // /names stay literal text.
-    let promptContent = mcpExpansion?.expanded ?? sessionMessage?.content ?? req.content;
+    let promptContent = sessionMessage?.content ?? mcpExpansion?.expanded ?? req.content;
     let slashCommand: string | undefined = mcpExpansion?.command;
     let skillMentions: UiMessage["skillMentions"];
-    if (!sessionMessage && !mcpExpansion && /(^|\s)\/\S/.test(req.content)) {
+    let agentMentions: UiMessage["agentMentions"];
+    const hasSlashToken = !sessionMessage && /(^|\s)\/\S/.test(req.content);
+    if (!sessionMessage && !mcpExpansion && (hasSlashToken || req.content.includes("@"))) {
       try {
-        const root = await optionalWorkspaceRoot();
-        const commandEnd = req.content.search(/\s/);
-        const commandName = req.content.startsWith("/")
-          ? req.content.slice(1, commandEnd === -1 ? undefined : commandEnd)
-          : "";
-        const commands = await composerCommandService.buildComposerCommands(
-          session.remoteWorkspace ? null : launch.projectPath ?? root,
-          { remote: Boolean(session.remoteWorkspace) },
-        );
-        const command = commands.find((item) => item.name === commandName);
-        const activeSkills = new Map(
-          commands.flatMap((item) => item.kind === "skill" && item.skillId
-            ? [[item.name, item.skillId] as const]
-            : []),
-        );
-        const mentions = findSkillMentions(req.content, activeSkills);
-        if (mentions.length > 0 && (!command || command.kind === "skill")) {
-          let body = "";
-          let end = 0;
-          for (const mention of mentions) {
-            body += req.content.slice(end, mention.start);
-            end = mention.end;
+        const foundAgents = await resolvePromptAgentMentions({
+          content: req.content,
+          mode: launch.sidecarParams?.mode,
+          bundleDelegation: !!modeDefinition?.bundle && modeDefinition.id === promptMode &&
+            modePermissionFor(modeDefinition, preparedMode?.modeTurn?.stageId) === "agent",
+          subagentNames: Array.isArray(launch.sidecarParams?.subagents)
+            ? launch.sidecarParams.subagents.map((definition: { name: string }) => definition.name)
+            : [],
+          workspaceRoot: session.remoteWorkspace
+            ? null
+            : (launch.workspaceRoot ?? launch.projectPath ?? null),
+        });
+        if (!hasSlashToken) {
+          if (foundAgents.length > 0) {
+            promptContent = composeMentionPrompt(req.content, [], foundAgents);
+            slashCommand = req.content;
+            agentMentions = foundAgents;
           }
-          body = (body + req.content.slice(end)).trim();
-          const ids = [...new Set(mentions.map((mention) => mention.id))];
-          promptContent = [
-            `Call the \`Skill\` tool with each of these ids before answering this request, in order: ${ids.map((id) => JSON.stringify(id)).join(", ")}. Follow the loaded skill instructions.`,
-            body,
-          ]
-            .filter(Boolean)
-            .join("\n\n");
-          slashCommand = req.content;
-          skillMentions = mentions;
-        } else if (req.content.startsWith("/")) {
-          const templates = await loadComposerTemplatesCached(root);
-          const expansion = expandSlashInvocation(req.content, templates);
-          if (expansion) {
-            promptContent = expansion.expanded;
-            slashCommand = expansion.command;
+        } else {
+          const root = await optionalWorkspaceRoot();
+          const commandEnd = req.content.search(/\s/);
+          const commandName = req.content.startsWith("/")
+            ? req.content.slice(1, commandEnd === -1 ? undefined : commandEnd)
+            : "";
+          const commands = await composerCommandService.buildComposerCommands(
+            session.remoteWorkspace ? null : launch.projectPath ?? root,
+            // The run's own definition wins over the session mode: a staged run
+            // keeps offering the skills of the mode it is executing.
+            { remote: Boolean(session.remoteWorkspace), mode: modeDefinition?.id ?? promptMode },
+          );
+          const command = commands.find((item) => item.name === commandName);
+          const activeSkills = new Map(
+            commands.flatMap((item) => item.kind === "skill" && item.skillId
+              ? [[item.name, item.skillId] as const]
+              : []),
+          );
+          const mentions = findSkillMentions(req.content, activeSkills);
+          // A leading template keeps its expansion; agent mentions ride along
+          // only on a draft whose first token is no app or template command.
+          const mentionable = !command || command.kind === "skill";
+          if (mentionable && (mentions.length > 0 || foundAgents.length > 0)) {
+            promptContent = composeMentionPrompt(req.content, mentions, foundAgents);
+            slashCommand = req.content;
+            if (mentions.length > 0) skillMentions = mentions;
+            if (foundAgents.length > 0) agentMentions = foundAgents;
+          } else if (req.content.startsWith("/")) {
+            const templates = await loadComposerTemplatesCached(root);
+            const expansion = expandSlashInvocation(req.content, templates);
+            if (expansion) {
+              promptContent = expansion.expanded;
+              slashCommand = expansion.command;
+            }
           }
         }
       } catch (error) {
@@ -443,7 +540,7 @@ export function registerAgentIpc({
     );
     let preparedAttachments: PreparedPromptAttachment[];
     try {
-      preparedAttachments = await preparePromptAttachments(
+      preparedAttachments = sessionMessage ? [] : await preparePromptAttachments(
         dataDir,
         req.sessionId,
         !session.remoteWorkspace && typeof session.projectPath === "string" && session.projectPath.trim()
@@ -464,7 +561,7 @@ export function registerAgentIpc({
     // A `pi-desktop://session/<id>` link in the draft becomes a bounded excerpt
     // that travels with this message from now on (issue #1324). A skipped link
     // stays plain text; nothing else about the prompt changes.
-    const sessionReferences = await resolveSessionReferences({
+    const sessionReferences = sessionMessage ? [] : await resolveSessionReferences({
       host,
       logger,
       sessionId: req.sessionId,
@@ -474,19 +571,8 @@ export function registerAgentIpc({
           : undefined,
       content: req.content,
     });
-    const modelContent = appendPromptFallbackPaths(
-      promptContent,
-      preparedAttachments,
-    );
+    const modelContent = sessionMessage?.content ?? appendPromptFallbackPaths(promptContent, preparedAttachments);
 
-    // Persist user message
-    const revisionMeta = (req as any).__revisionMeta as
-      | {
-          rootUserId?: string;
-          revisionCount?: number;
-          activeRevision?: number;
-        }
-      | undefined;
     // The renderer already shows this row under its own id (D288); persisting
     // and echoing under the same id lets the echo replace it in place.
     const userMessage = {
@@ -496,6 +582,7 @@ export function registerAgentIpc({
       ),
 
       role: "user" as const,
+      turnId: durableTurnId,
       content: promptContent,
       ...(sessionMessage ? { sessionMessage: sessionMessage.origin } : {}),
       createdAt: new Date().toISOString(),
@@ -511,6 +598,7 @@ export function registerAgentIpc({
       ...(voiceOrigin ? { voiceOrigin } : {}),
       ...(slashCommand ? { command: slashCommand } : {}),
       ...(skillMentions ? { skillMentions } : {}),
+      ...(agentMentions ? { agentMentions } : {}),
       ...(revisionMeta?.revisionCount
         ? {
             revisionRootId: revisionMeta.rootUserId,
@@ -519,15 +607,17 @@ export function registerAgentIpc({
           }
         : {}),
     };
-    // A Host-started mode turn is not user input and is never recorded as one.
-    if (!modeOrigin) try {
-      await host.call("session.appendMessage", {
+    // A Host-started continuation is not user input and is never recorded as one.
+    let insertedUserMessageId: string | null | undefined;
+    if (!modeOrigin && !background) try {
+      const persisted = await host.call<{ insertedUserMessageId?: string | null }>("session.appendMessage", {
         sessionId: req.sessionId,
         message: userMessage,
         turnId: durableTurnId,
       });
+      insertedUserMessageId = persisted?.insertedUserMessageId;
     } catch (error) {
-      if (preparedMode) await modeRuns.abandonTurn(req.sessionId, durableTurnId).catch(() => undefined);
+      if (preparedMode?.modeTurn) await modeRuns.abandonTurn(req.sessionId, durableTurnId).catch(() => undefined);
       await finishTurn(
         req.sessionId,
         "error",
@@ -540,7 +630,17 @@ export function registerAgentIpc({
       // restarting it here would run a prompt the transcript does not contain.
       throw error;
     }
-    if (!modeOrigin) {
+    if (insertedUserMessageId && !sessionMessage && !truncateFromMessageId && truncateBefore === undefined &&
+        !scheduledRunsBySession?.has(req.sessionId) && !isAutomationRequest(req)) {
+      try {
+        observePersistedUserMessage?.({ sessionId: req.sessionId, turnId: durableTurnId, messageId: insertedUserMessageId });
+      } catch (error) {
+        logger.app("plugin", "warn", "persisted user message observation failed", {
+          sessionId: req.sessionId, data: String(error),
+        });
+      }
+    }
+    if (!modeOrigin && !background) {
       emitAgentEvent({
         sessionId: req.sessionId,
         ts: Date.now(),
@@ -561,26 +661,39 @@ export function registerAgentIpc({
         sessionMessage.origin.messageId.trim() &&
         sessionMessage.origin.replyToMessageId?.trim(),
       );
-    // sessionMessage was resolved from the Host ledger above; keep this
-    // provenance Main-owned and tied to the durable turn, never the prompt text.
+    // Only the Host claim can enable a silent completion reply on this turn.
     if (isTrustedCompletionNotice) completionNoticeTurns.add(durableTurnId);
     try {
+      let completion: UiMessage | undefined;
+      if (background) {
+        if (getHost() !== host || getSidecar() !== sidecar || launch.sidecarParams.remoteWorkspace || !isTurnDispatchable(req.sessionId, durableTurnId)) {
+          throw new Error("Background continuation admission expired");
+        }
+        const snapshot = await host.call("backgroundContinuations.claim", { sessionId: req.sessionId, id: background.id, turnId: durableTurnId });
+        completion = backgroundCompletionMessage(background.id, durableTurnId, snapshot);
+        await host.call("session.appendMessage", { sessionId: req.sessionId, message: completion, turnId: durableTurnId });
+        emitAgentEvent({ sessionId: req.sessionId, turnId: durableTurnId, ts: Date.now(), event: { type: "message_end", message: completion } });
+        if (getHost() !== host || getSidecar() !== sidecar || !isTurnDispatchable(req.sessionId, durableTurnId)) throw new Error("Background continuation dispatch expired");
+      }
       result = await sidecar.call<{ accepted: boolean; turnId: string }>(
         "agent.prompt",
         {
           ...launch.sidecarParams,
-          ...(preparedMode
-            ? { mode: preparedMode.definition.id, modeDefinition: preparedMode.definition, modeTurn: preparedMode.modeTurn }
-            : {}),
+          mode: preparedMode?.modeTurn ? preparedMode.definition.id : promptMode,
+          ...(modeDefinition ? { modeDefinition: toSidecarModeDefinition(modeDefinition) } : {}),
+          ...(preparedMode?.modeTurn ? { modeTurn: preparedMode.modeTurn } : {}),
           // The host-created durable turn is the approval identity used by
           // Rust. The runtime must not replace it with a provider-local UUID.
           turnId: durableTurnId,
-          content: modelContent,
+          cacheWarmingEligible: !background && !voiceOrigin && !launch.sidecarParams.remoteWorkspace &&
+            !scheduledRunsBySession?.has(req.sessionId) && !isAutomationRequest(req),
+          content: background ? "" : modelContent,
+          ...(completion ? { backgroundCompletion: completion } : {}),
           ...(mcpExpansion ? { mcpServerIds: mcpExpansion.mcpServerIds, mcpToolNames: mcpExpansion.mcpToolNames } : {}),
           ...(sessionMessage ? { sessionMessage: sessionMessage.origin } : {}),
           attachments: [
             ...preparedAttachments
-              .filter((attachment) => attachment.inlineData)
+              .filter((attachment) => attachment.inlineData || attachment.message.lineRange)
               .map((attachment) => ({
                 path: attachment.message.ref,
                 name: attachment.message.name,
@@ -588,6 +701,7 @@ export function registerAgentIpc({
                 mimeType: attachment.message.mimeType,
                 size: attachment.message.size,
                 data: attachment.inlineData,
+                ...(attachment.message.lineRange ? { lineRange: attachment.message.lineRange } : {}),
                 ...(attachment.message.inlinePath
                   ? { inlinePath: attachment.message.inlinePath }
                   : {}),
@@ -601,21 +715,22 @@ export function registerAgentIpc({
               text: attachment.text,
             })),
           ],
-          ...(modeOrigin ? {} : { userMessageId: userMessage.id }),
-          // Per-turn permission ceiling override (R1 leftover; spec §7.3). The
-          // sidecar records it on the turn context; enforcement of a NARROWER
-          // ceiling still routes through the session's stored mode until
-          // host-core `session.beginTurn` accepts the scoped param.
-          ...(req.permissionMode ? { permissionMode: req.permissionMode } : {}),
+          ...(modeOrigin || background ? {} : { userMessageId: userMessage.id }),
         },
       );
     } catch (e) {
+      if (background) await host.call("backgroundContinuations.fail", { sessionId: req.sessionId, id: background.id }).catch((error: unknown) => logger.app("session", "warn", "Background continuation failure could not be recorded", { data: String(error) }));
       completionNoticeTurns.delete(durableTurnId);
-      if (preparedMode) await modeRuns.abandonTurn(req.sessionId, durableTurnId).catch(() => undefined);
+      if (preparedMode?.modeTurn) await modeRuns.abandonTurn(req.sessionId, durableTurnId).catch(() => undefined);
       await finishTurn(req.sessionId, "error", (e as any)?.errorCode, {
         turnId: durableTurnId,
       });
       throw e;
+    }
+    if (result.accepted && !modeOrigin && preparedMode?.definition.id === "goal") {
+      await modeRuns.resetGoalInput(req.sessionId).catch((error: unknown) => {
+        logger.app("session", "warn", "accepted Goal input mode reset failed", { sessionId: req.sessionId, data: String(error) });
+      });
     }
     logger.app("session", "info", "prompt accepted", {
       sessionId: req.sessionId,
@@ -631,51 +746,84 @@ export function registerAgentIpc({
   handle(IPC.invoke.agentCompact, async (req: { sessionId: string }) => {
     rejectNativeAgentOperation(req.sessionId);
     if (!host || !sidecar) throw new Error("backend unavailable");
-    if (activeTurns.has(req.sessionId)) {
-      throw Object.assign(new Error("Session already has an active turn"), {
-        errorCode: ErrorCodes.AGENT_BUSY,
+    // Hold the session operation across admission (busy check, settings,
+    // session read, launch resolution) so a prompt submitted during setup
+    // queues behind it instead of starting a turn the compaction would run
+    // against mid-stream (issue #2289).
+    const releaseSessionOperation = await acquireSessionOperation(req.sessionId);
+    let ownsCompaction = false;
+    let detail: { session?: any };
+    let launch: any;
+    try {
+      if (activeTurns.has(req.sessionId)) {
+        throw Object.assign(new Error("Session already has an active turn"), {
+          errorCode: ErrorCodes.AGENT_BUSY,
+        });
+      }
+      // A second compact behind a still-pending first one must not reach the
+      // sidecar: its failure path would clear the mark the first compaction
+      // still holds and un-guard admission (issue #2289 re-review).
+      if (compactingSessions.has(req.sessionId)) {
+        throw Object.assign(new Error("Session is already compacting"), {
+          errorCode: ErrorCodes.AGENT_BUSY,
+        });
+      }
+      const settings = await host.call<any>("settings.get");
+      detail = await host.call<{ session?: any }>("session.get", {
+        id: req.sessionId,
       });
+      if (!detail.session) {
+        throw Object.assign(new Error("Session not found"), {
+          errorCode: ErrorCodes.NOT_FOUND,
+        });
+      }
+      launch = await resolveAgentRuntimeLaunch(
+        req.sessionId,
+        detail.session,
+        settings,
+      );
+      sidecar.setProjectInstructionRoot(req.sessionId, launch.workspaceRoot ?? launch.projectPath);
+      // Mark before releasing: the mark is what admission sees, while the
+      // released operation is what keeps Stop live — agentAbort acquires the
+      // same operation and must not wait for the summarization to finish.
+      compactingSessions.add(req.sessionId);
+      ownsCompaction = true;
+    } finally {
+      releaseSessionOperation();
     }
-    const settings = await host.call<any>("settings.get");
-    const detail = await host.call<{ session?: any }>("session.get", {
-      id: req.sessionId,
-    });
-    if (!detail.session) {
-      throw Object.assign(new Error("Session not found"), {
-        errorCode: ErrorCodes.NOT_FOUND,
-      });
-    }
-    const launch = await resolveAgentRuntimeLaunch(
-      req.sessionId,
-      detail.session,
-      settings,
-    );
-    sidecar.setProjectInstructionRoot(req.sessionId, launch.workspaceRoot ?? launch.projectPath);
     // A lost reply is not the sidecar's verdict: the sidecar keeps summarizing
     // and persists the checkpoint through host-core, so the durable record
     // decides whether this manual compaction succeeded (issue #795).
     const startedWith = compactionRecordId(detail.session);
-    let result: unknown;
     try {
-      result = await sidecar.call("agent.compact", launch.sidecarParams);
-    } catch (error) {
-      if (!isRpcTimeoutError(error)) throw error;
-      const settled = await host.call<{ session?: unknown }>("session.get", {
-        id: req.sessionId,
-      });
-      const landed = compactionRecordId(settled.session);
-      if (landed === startedWith) throw error;
-      logger.app("session", "warn", "manual compaction outlived its transport deadline; the checkpoint landed", {
+      let result: unknown;
+      try {
+        result = await sidecar.call("agent.compact", launch.sidecarParams);
+      } catch (error) {
+        if (!isRpcTimeoutError(error)) throw error;
+        const settled = await host.call<{ session?: unknown }>("session.get", {
+          id: req.sessionId,
+        });
+        const landed = compactionRecordId(settled.session);
+        if (landed === startedWith) throw error;
+        logger.app("session", "warn", "manual compaction outlived its transport deadline; the checkpoint landed", {
+          sessionId: req.sessionId,
+          data: { compactionId: landed },
+        });
+        return { accepted: true };
+      }
+      logger.app("session", "info", "context compacted manually", {
         sessionId: req.sessionId,
-        data: { compactionId: landed },
+        data: { providerId: launch.providerId, modelId: launch.modelId },
       });
-      return { accepted: true };
+      return result;
+    } finally {
+      // Only the call that won compaction ownership may clear the mark: a
+      // rejected duplicate must never un-guard the first compaction.
+      if (ownsCompaction) {
+        compactingSessions.delete(req.sessionId);
+      }
     }
-    logger.app("session", "info", "context compacted manually", {
-      sessionId: req.sessionId,
-      data: { providerId: launch.providerId, modelId: launch.modelId },
-    });
-    return result;
   });
 
   handle(IPC.invoke.agentAbort, async (req: { sessionId: string; turnId?: string }) => {
@@ -769,7 +917,9 @@ export function registerAgentIpc({
   handle(IPC.invoke.agentQueuePush, async (req: AgentQueuePushRequest) => {
     rejectNativeAgentOperation(req.sessionId);
     if (!agentHostBridge) throw new Error("agent host unavailable");
-    return agentHostBridge.queue.push(req);
+    const sessionMessageId = sessionMessageIdForPrompt(req);
+    if (goalStartRequested(req)) return queueGoal(req);
+    return agentHostBridge.queue.push(sessionMessageId ? { ...req, sessionMessageId } : req);
   });
   handle(IPC.invoke.agentQueueList, async (req: { sessionId: string }) => {
     rejectNativeAgentOperation(req.sessionId);

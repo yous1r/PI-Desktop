@@ -30,11 +30,12 @@ A plugin can contribute one or more of these capabilities:
 | Session import | Import, read, rename, and delete this plugin's own history | `contributes.sessionSources`, matching `session.*` grants |
 | Usage facts | Compute your own usage dashboard | `pi.usage.listTurns`, `usage.read` |
 | Composer transform | An explicit draft-text action with undo | `contributes.composerTransforms`, `onComposerTransform`, `composer.transform` |
+| Session context card | A host-rendered group of text rows for the selected local session | `contributes.contextCards`, `ui.contextCards`, [process hooks](#local-session-context-cards) |
 | Global shortcut | Invoke your command while the app is unfocused | `contributes.globalShortcuts`, `pi.keyboard`, `keyboard.globalShortcut` |
 | Trusted agent extension | pi ExtensionAPI hooks, tools, commands, and custom agents | `contributes.agentExtensions`, `agent.extension` |
 | Real-time connection | Host-owned, bounded WebSockets | `pi.net.websocket`, `net.websocket` |
-| Managed authenticated connection | Call user-configured services without exporting credentials to plugins | `pi.connections`, `net.connection`, native plugin settings ([contract](spec/07-plugins/17-owned-extension-services.md)) |
-| Owned extension service | Await resident plugin work from a trusted extension callback | `ctx.owner.call`, `contributes.agentExtensionOperations`, `onAgentExtensionCall` ([contract](spec/07-plugins/17-owned-extension-services.md)) |
+| Managed authenticated connection | Call user-configured services without exporting credentials to plugins | `pi.connections`, `net.connection`, native plugin settings ([contract](spec/07-plugins/19-owned-extension-services.md)) |
+| Owned extension service | Await resident plugin work from a trusted extension callback | `ctx.owner.call`, `contributes.agentExtensionOperations`, `onAgentExtensionCall` ([contract](spec/07-plugins/19-owned-extension-services.md)) |
 | Browser / desktop control | Reviewed browser or app operations | `pi.browser`, `browser.cdp`; `pi.desktop`, `desktop.control` |
 | Speech adapter | Add a speech protocol handled by the plugin process | `pi.speech`, `speech.adapter.register` |
 
@@ -174,8 +175,10 @@ The following three files show the complete command-to-panel path.
 `schemaVersion`, `id`, `name`, `version`, and `main` are required. Entry, view,
 and skill paths are relative to the plugin root and must stay
 inside it. Theme assets have a separately validated external-path route (§6.7).
-Plugin ids must match `^[a-z0-9]+(\.[a-z0-9_-]+)+$`; uppercase and undotted
-ids are rejected. `activationEvents` is descriptive metadata today, not a lazy
+The devkit’s `pi-plugin check` and `pi-plugin pack` require ids to match `^[a-z0-9]+(\.[a-z0-9_-]+)+$`; uppercase and undotted
+ids are rejected by those commands. Direct development loading does not enforce
+this pattern: runtime manifest validation currently requires only a non-empty id.
+`activationEvents` is descriptive metadata today, not a lazy
 activation scheduler: enabled plugins load at startup or explicit enable/load.
 Declare only the permissions the plugin actually needs.
 
@@ -483,10 +486,16 @@ Clicking a delivered notification restores and focuses the main window, but
 does not activate a session.
 
 The panel bridge also exposes `ui.showToast`, `ui.closePanel`,
-`plugin.getSettings`, and `workspace.get`. A channel the host does not implement
-itself is forwarded to your `onPanelInvoke(channel, payload)`, so a panel can
+`plugin.getSettings`, `workspace.get`, and `projects.list`. A channel the host
+does not implement itself is forwarded to your `onPanelInvoke(channel, payload)`, so a panel can
 talk to its own plugin over channels you define; a plugin that exports no
 `onPanelInvoke` gets `UNSUPPORTED` back.
+
+`pi.projects.list()` adds project-picker support without requiring an active
+session or a manifest permission. Entries use the decimal `projects.id` as
+`projectId`, include ungrouped projects, and always provide `primaryPath` and
+primary-first `roots`. A stopped or unavailable Host returns `[]`. See the
+[project API contract](spec/07-plugins/03-plugin-api.md#projects-workspace-fs).
 
 ### 6.5 File scope
 
@@ -718,6 +727,36 @@ of a view that reaches the workspace over the public bridge: `fs.openDefault`
 and `fs.reveal` for the two actions only the host can perform, and its plugin-owned
 `onPanelInvoke` operations. Custom channels must validate their own payloads;
 they are not automatically converted into permission-gated `pi.fs` calls.
+
+### 6.8.1 Sidebar pages and view scope
+
+Two optional fields change where a view lives and how many pages it has:
+
+```json
+{
+  "contributes": {
+    "views": [
+      { "id": "board", "title": "Board", "icon": "list-checks", "entry": "views/board.html", "placement": "sidebar" },
+      { "id": "notes", "title": "Project notes", "icon": "book", "entry": "views/notes.html", "scope": "project" }
+    ]
+  },
+  "permissions": ["ui.view"]
+}
+```
+
+- `placement: "sidebar"` adds an entry to the left navigation, after New task,
+  Scheduled tasks, and Plugin market, that opens the view as a full page in the
+  center. The host draws the page header. Back / forward and a second click on
+  the entry return to where the user came from. A sidebar page is not a work
+  panel tab: it cannot set `acceptsTranscriptSelection` and `pi.ui.revealView`
+  does not show it.
+- `scope` is `global` (default, one page for the app), `project` (one page per
+  local project), or `session` (one page per local conversation). Scoped pages
+  receive `piViewScope` plus `piProjectPath` and/or `piSessionId` in their URL.
+  A project view stays on screen, without reloading, while the user switches
+  between conversations of that project.
+
+`examples/plugins/view-scope` shows all three combinations.
 
 ### 6.9 MCP server
 
@@ -1091,6 +1130,30 @@ service, Composer transform, or selected-session snapshot does not grant a
 transcript read. Handle `TIMEOUT`, `RATE_LIMITED`, and classified provider
 failures rather than retrying indefinitely.
 
+### Local session context cards
+
+For a task list owned by your plugin, declare just `"permissions": ["ui.contextCards"]`
+and `"contributes": { "contextCards": [{ "id": "tasks", "title": "Tasks" }] }`.
+Return every row you want the user to see, including those beyond the preview:
+
+```js
+const tasks = new Map(); // Plugin-owned records keyed by local session ID.
+exports.onContextCardItems = ({ id, sessionId }) => id === "tasks"
+  ? (tasks.get(sessionId) ?? []).map(task => ({ id: task.id, title: task.title,
+      status: task.done ? "completed" : "idle", onSelect: "complete" })) : [];
+exports.onContextCardAction = ({ id, action, sessionId, itemId }) => {
+  if (id !== "tasks" || action !== "complete") return;
+  const task = tasks.get(sessionId)?.find(task => task.id === itemId);
+  if (task) task.done = true;
+};
+```
+
+Use the hook's `locale` for plugin-owned row text. A group may also declare its
+own `onAction`: **All** invokes it directly instead of opening the host list.
+Omit it to keep the host overflow list. Both action names are local messages
+to this same module, never command IDs. No panel, HTML, CSS or renderer entry
+is needed. See [limits and lifecycle](spec/07-plugins/03-plugin-api.md#local-session-context-cards).
+
 ### 6.16 Composer transforms and suggestions
 
 A transform is invoked by the user and receives only `{ id, text, modelKey? }`.
@@ -1177,7 +1240,9 @@ have a 30s capture deadline.
 `desktop.control` exposes `pi.desktop.listOperations()` and
 `pi.desktop.invoke({ operation, args, confirm? })` over a reviewed catalog,
 never arbitrary IPC. Dangerous operations require `confirm: true` **and** the
-user's answer in a host-owned native dialog. Session collaboration `spawn` and
+user's answer in a host-owned native dialog. Only `agent/askTool/resolve`
+offers "Allow until quit"; tool permissions, plan checkpoints, extension
+prompts, and destructive operations ask every time. Session collaboration `spawn` and
 `send` additionally require an active plugin Agent tool invocation; the host
 supplies source session/turn identity. Read the [desktop-control contract](spec/07-plugins/03-plugin-api.md)
 before using operations that create, prompt, cancel, or delete sessions.
@@ -1408,6 +1473,7 @@ unsupported. The panel bridge is a smaller surface listed in API spec §6.
 | `pi.project` | `create` |
 | `pi.providers.oauth` | `prompt`, `notify` |
 | `pi.workspace` | `get` |
+| `pi.projects` | `list` |
 | `pi.desktop` | `listOperations`, `invoke` |
 | `pi.audio` | `getInputDevices`, `openInput`, `closeInput`, `getCaptureState`, `onInputFrame`, `offInputFrame`, `openOutput`, `writeOutput`, `stopOutput`, `closeOutput` |
 | `pi.keyboard` | `registerGlobalShortcut`, `unregisterGlobalShortcut`, `listGlobalShortcuts` |

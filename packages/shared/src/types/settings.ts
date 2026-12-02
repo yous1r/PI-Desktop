@@ -39,6 +39,44 @@ export type CloseBehavior = "ask" | "tray" | "quit";
 
 export type TranscriptDisplayMode = "flat" | "command-first" | "fully-folded";
 
+/**
+ * How subagents are presented in the transcript (issue #2549).
+ *
+ * - `transcript` (default, "Topology"): each fan-out is a main-agent card
+ *   linked to one node per delegate.
+ * - `rows` ("Single rows"): each delegation is its own card with the
+ *   delegate's avatar, live status, model and description. Selecting it
+ *   opens the delegate's Work panel record.
+ *
+ * The retired `bar` value (an avatar row above the composer) is still read
+ * as `rows`, its closest transcript presentation, without rewriting the
+ * stored value. Tool history, lifecycle rows and Work panel records are the
+ * same in both styles.
+ *
+ * Presentation only: neither value changes what a delegate does or what the
+ * host executes.
+ */
+export type SubagentStyle = "transcript" | "rows";
+
+/**
+ * Preferences for the user-supplied boot animation (D679 / ADR 0338).
+ *
+ * The file itself is never named here — it is discovered in
+ * `<dataDir>/startup/` — so these are only the two choices discovery cannot
+ * make: whether to play what it found, and whether a fast boot may cut the
+ * playback short.
+ */
+export type StartupAnimationSettings = {
+  /** `false` ignores a present file. Absent means play it. */
+  enabled?: boolean;
+  /**
+   * End the animation as soon as the shell has its initial state, instead of
+   * letting the video reach its last frame. Absent and `false` play it out,
+   * which is the shipped behavior.
+   */
+  skipWhenReady?: boolean;
+};
+
 export type AppSettings = {
   imageGeneration?: import("../image-generation.js").ImageGenerationBinding | null;
   /** All models marked for image generation; absent falls back to imageGeneration. */
@@ -53,6 +91,8 @@ export type AppSettings = {
   speech?: SpeechSettings;
   /** App-owned real-time voice bindings; separate from local dictation. */
   liveVoice?: LiveVoiceSettings;
+  /** Granted native application control (ADR 0342); off and unbound by default. */
+  computerUse?: import("../computer-use.js").ComputerUseSettings;
   defaultMode: Mode;
   /**
    * Budget a new builtin Goal run starts with. Absent or null keeps the
@@ -65,10 +105,20 @@ export type AppSettings = {
    * Absent and false use the bounded ten-retry policy.
    */
   infiniteProviderRetry?: boolean;
+  /** Opt-in local background result delivery; absent means disabled. */
+  backgroundJobContinuationEnabled?: boolean;
   /** Allow Agent mode to call TypeSafe Jev for explicit structured classifications. */
   jevEnabled?: boolean;
+  /**
+   * Offer the sandboxed `codemode` tool in Agent mode (ADR
+   * codemode-sandbox-boundary). Off when absent.
+   */
+  codemodeEnabled?: boolean;
   /** Prevent idle system sleep while this desktop app runs; off when absent. */
   keepAwakeWhileRunning?: boolean;
+  foregroundCacheWarmingEnabled?: boolean;
+  /** Enable scheduled task UI, tools and new runs. Absent means enabled. */
+  scheduledTasksEnabled?: boolean;
   /** Configured command shell for the agent Bash protocol tool. */
   defaultCommandShell?: CommandShellId;
   /** @deprecated Retained for one-time migration into pi.prompt-enhancement. */
@@ -93,6 +143,14 @@ export type AppSettings = {
    * launch.
    */
   macosWindowTranslucency?: boolean;
+  /**
+   * User-supplied boot animation played from `<dataDir>/startup/` (D679).
+   *
+   * Absent means the feature is on but dormant: with no file in that directory
+   * the boot surface stays the brand splash, which is why no field here has to
+   * be written for an existing installation to behave as it always did.
+   */
+  startupAnimation?: StartupAnimationSettings;
   /** UI language; `auto` (and absent) follows the OS locale. */
   language?: "auto" | "en" | "zh-CN" | "zh-TW" | "tr" | "de" | "es" | "fr" | "ko" | "pt-BR";
   /**
@@ -125,6 +183,25 @@ export type AppSettings = {
    * This is presentation only and never changes tool execution or stored data.
    */
   transcriptDisplayMode?: TranscriptDisplayMode;
+  /**
+   * Fold a settled activity group by default (issue #2094).
+   *
+   * `false` keeps every settled group open; absent and `true` fold them, so a
+   * completed turn expands to a compact list of what the agent did. There is no
+   * other tier: the old "groups of up to four rows stay open" rule is gone,
+   * because a switch labelled auto-collapse must not still collapse something.
+   */
+  autoCollapseSettledGroups?: boolean;
+  /**
+   * Fold reasoning that is no longer being generated (issue #2094).
+   *
+   * Only meaningful while `showThinking` renders reasoning rows. `false` keeps
+   * every rendered Thinking row open; absent and `true` fold all of them except
+   * the row the live turn is still streaming.
+   */
+  autoCollapseThinking?: boolean;
+  /** Open the context card on entry to a local conversation. Missing means on. */
+  sessionContextDefaultOpen?: boolean;
   /**
    * @deprecated Replaced by `transcriptDisplayMode`. Retained for persisted
    * settings and older clients; current rendering no longer reads it.
@@ -209,6 +286,12 @@ export type AppSettings = {
    */
   inlineVisualizations?: boolean;
   /**
+   * Subagent presentation; see `SubagentStyle`. An absent or unknown value
+   * reads as `transcript` and a stored legacy `bar` reads as `rows`; reading
+   * never persists either result.
+   */
+  subagentStyle?: SubagentStyle;
+  /**
    * Prevent the display from sleeping while the app is running. Uses
    * Electron's `powerSaveBlocker` with `prevent-display-sleep` on all
    * platforms. Absent and false mean the system manages sleep normally.
@@ -230,6 +313,12 @@ export type AppSettings = {
    * disabled, so a fresh install shows a clean sidebar until the user opts in.
    */
   sidebarSessionTime?: boolean;
+  /**
+   * Per-module visibility for the left sidebar. Every module is shown unless
+   * its key is explicitly `false`, so an absent object keeps the released
+   * layout. Settings stays reachable regardless: it has no key here.
+   */
+  sidebarModules?: SidebarModulePreferences;
   /** Voice input settings (D-voice-runtime). */
   voice?: VoiceInputSettings;
   /**
@@ -258,6 +347,26 @@ export type VoiceInputSettings = {
 export type LinkOpenTarget = "workpanel" | "external";
 
 export type ContextUsageDisplay = "remaining" | "used";
+
+/**
+ * Hideable sidebar modules. Child modules (a section's toolbar buttons) only
+ * render while their parent section is visible.
+ */
+export type SidebarModuleId =
+  | "newTask"
+  | "scheduled"
+  | "pluginMarket"
+  | "pinnedSessions"
+  | "sessions"
+  | "sessionSort"
+  | "newSession"
+  | "projects"
+  | "newProject"
+  | "projectNewTask"
+  | "buildVersion";
+
+/** `false` hides a module; absent or `true` shows it. */
+export type SidebarModulePreferences = Partial<Record<SidebarModuleId, boolean>>;
 
 /**
  * One action the transcript background radial menu can place on a direction.

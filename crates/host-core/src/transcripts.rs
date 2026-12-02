@@ -40,8 +40,14 @@ pub(crate) mod binary_storage;
 mod binary_storage_tests;
 pub mod layout;
 #[cfg(test)]
+mod review_state_tests;
+mod suffix;
+#[cfg(test)]
+mod suffix_tests;
+#[cfg(test)]
 use layout::refresh_layout;
 pub use layout::TranscriptLayout;
+pub use suffix::read_closed_message_suffix;
 
 /// Bumped when the line format changes shape incompatibly.
 pub const TRANSCRIPT_SCHEMA: i64 = 2;
@@ -64,6 +70,31 @@ pub struct MessageRecord {
     pub meta: Option<Value>,
     /// RFC3339; storage keeps the wire spelling so files stay human-readable.
     pub created_at: String,
+}
+
+/// Append-only metadata update for a review snapshot owned by a tool message.
+/// Keeping this separate from the message line preserves its physical position
+/// without copying the rest of a potentially very large transcript.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolReviewStateRecord {
+    pub message_id: String,
+    pub snapshot_id: String,
+    pub state: String,
+}
+
+fn parse_tool_review_state(
+    line: &str,
+    invalid_utf8: bool,
+) -> Result<Option<ToolReviewStateRecord>> {
+    match serde_json::from_str(line) {
+        Ok(record) => Ok(Some(record)),
+        Err(error) if invalid_utf8 || error.is_eof() => {
+            tracing::warn!(%error, "skipping torn tool review state line");
+            Ok(None)
+        }
+        Err(error) => Err(error).context("decode tool review state"),
+    }
 }
 
 /// Durable model-context checkpoint. The visible message transcript remains
@@ -183,6 +214,46 @@ pub struct TranscriptRead {
     pub compactions: Vec<CompactionRecord>,
 }
 
+fn apply_tool_review_states(messages: &mut [MessageRecord], updates: &[ToolReviewStateRecord]) {
+    let latest: std::collections::HashMap<_, _> = updates
+        .iter()
+        .map(|update| {
+            (
+                (update.message_id.as_str(), update.snapshot_id.as_str()),
+                update.state.as_str(),
+            )
+        })
+        .collect();
+    for message in messages.iter_mut().filter(|message| message.role == "tool") {
+        let Some(blocks) = message.blocks.as_array_mut() else {
+            continue;
+        };
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) != Some("tool_call") {
+                continue;
+            }
+            let Some(review) = block
+                .get_mut("result")
+                .and_then(Value::as_object_mut)
+                .and_then(|result| result.get_mut("details"))
+                .and_then(Value::as_object_mut)
+                .and_then(|details| details.get_mut("review"))
+                .and_then(Value::as_object_mut)
+            else {
+                continue;
+            };
+            let Some(state) = review
+                .get("snapshotId")
+                .and_then(Value::as_str)
+                .and_then(|snapshot_id| latest.get(&(message.id.as_str(), snapshot_id)))
+            else {
+                continue;
+            };
+            review.insert("state".into(), Value::String((*state).to_string()));
+        }
+    }
+}
+
 /// Resolve a stable ID without materializing historical message bodies. The
 /// reverse scan agrees with last-write-wins transcript deduplication.
 pub fn find_message_position(
@@ -201,11 +272,30 @@ pub fn find_message_position(
     let mut raw = Vec::new();
     let mut line = String::new();
     for (position, offset) in layout.message_offsets.iter().enumerate().rev() {
+        if layout
+            .message_ids
+            .get(position)
+            .and_then(Option::as_deref)
+            .is_some_and(|id| id != message_id)
+        {
+            continue;
+        }
         let invalid_utf8 = read_layout_line(&mut reader, *offset, "message", &mut raw, &mut line)?;
-        match serde_json::from_str::<Identity>(&line) {
+        let decoded = serde_json::from_str::<Identity>(&line);
+        if let Ok(identity) = &decoded {
+            if layout
+                .message_ids
+                .get(position)
+                .and_then(Option::as_deref)
+                .is_some_and(|cached| cached != identity.id)
+            {
+                return Err(layout::invalid_boundary());
+            }
+        }
+        match decoded {
             Ok(identity) if identity.id == message_id => return Ok(Some(position)),
             Ok(_) => {}
-            Err(error) if invalid_utf8 => {
+            Err(error) if invalid_utf8 || error.is_eof() => {
                 tracing::warn!(%error, "skipping invalid indexed transcript identity");
             }
             Err(error) => return Err(error).context("decode indexed transcript message identity"),
@@ -237,7 +327,7 @@ pub fn read_tool_call(
         }
         let identity: Value = match serde_json::from_str(&line) {
             Ok(value) => value,
-            Err(error) if invalid_utf8 => {
+            Err(error) if invalid_utf8 || error.is_eof() => {
                 tracing::warn!(%error, "skipping invalid indexed transcript tool-call identity");
                 continue;
             }
@@ -256,9 +346,29 @@ pub fn read_tool_call(
                 });
         if matches_call {
             match binary_storage::read(&line) {
-                Ok(record) => return Ok(Some(record)),
-                Err(error) if binary_storage::is_error(&error) => return Err(error),
-                Err(error) if invalid_utf8 => {
+                Ok(mut record) => {
+                    let mut updates = Vec::new();
+                    for offset in &layout.tool_review_state_offsets {
+                        let invalid_utf8 = read_layout_line(
+                            &mut reader,
+                            *offset,
+                            "tool_review_state",
+                            &mut raw,
+                            &mut line,
+                        )?;
+                        if let Some(update) = parse_tool_review_state(&line, invalid_utf8)? {
+                            updates.push(update);
+                        }
+                    }
+                    apply_tool_review_states(std::slice::from_mut(&mut record), &updates);
+                    return Ok(Some(record));
+                }
+                Err(error)
+                    if binary_storage::is_error(&error) && !binary_storage::is_torn_eof(&error) =>
+                {
+                    return Err(error)
+                }
+                Err(error) if invalid_utf8 || binary_storage::is_torn_eof(&error) => {
                     tracing::warn!(%error, "skipping invalid indexed tool-call message");
                 }
                 Err(error) => {
@@ -307,6 +417,8 @@ fn read_layout_line(
     raw: &mut Vec<u8>,
     line: &mut String,
 ) -> Result<bool> {
+    #[cfg(test)]
+    LAYOUT_LINE_READS.with(|reads| reads.set(reads.get() + 1));
     reader.seek(SeekFrom::Start(offset))?;
     let (read, invalid_utf8) = read_line_tolerant(reader, raw, line)?;
     if read == 0 {
@@ -316,6 +428,20 @@ fn read_layout_line(
         return Err(layout::invalid_boundary());
     }
     Ok(invalid_utf8)
+}
+
+#[cfg(test)]
+thread_local! {
+    static LAYOUT_LINE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WHOLE_FILE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Reads of every message line — the full read, and the rewrite in
+/// `update_message` — on this thread since the last call. Tests use it to pin
+/// paths that must stay independent of history length.
+#[cfg(test)]
+pub(crate) fn take_whole_file_reads() -> usize {
+    WHOLE_FILE_READS.with(|reads| reads.replace(0))
 }
 
 /// Whether a JSON string for this value is the value itself.
@@ -427,6 +553,7 @@ fn sniff_line_kind(line: &str) -> Option<&'static str> {
                     b"session" => Some("session"),
                     b"revision" => Some("revision"),
                     b"revision_live" => Some("revision_live"),
+                    b"tool_review_state" => Some("tool_review_state"),
                     _ => None,
                 };
             }
@@ -796,6 +923,8 @@ fn append_line(path: &Path, header: Option<String>, line: String) -> Result<()> 
     }
     let fresh = !path.exists();
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let before = file.metadata()?;
+    let before_stamp = layout::modification_stamp(path, &before);
     let mut buf = String::new();
     if fresh {
         buf.push_str(
@@ -817,7 +946,9 @@ fn append_line(path: &Path, header: Option<String>, line: String) -> Result<()> 
     file.flush()?;
     file.sync_data()
         .with_context(|| format!("flush {}", path.display()))?;
-    binary_integrity::appended(path, file)
+    binary_integrity::appended(path, file)?;
+    layout::note_append(path, &before, before_stamp.as_deref());
+    Ok(())
 }
 
 /// Whether a non-empty file ends in a newline; an empty file counts as
@@ -878,6 +1009,30 @@ pub fn append_compaction(
     .with_context(|| format!("append compaction {}", path.display()))
 }
 
+/// Append a review-state mutation without rewriting the message or transcript.
+pub fn append_tool_review_state(
+    data_dir: &Path,
+    session_id: &str,
+    message_id: &str,
+    snapshot_id: &str,
+    state: &str,
+) -> Result<()> {
+    let path = transcript_path(data_dir, session_id)?;
+    append_line(
+        &path,
+        None,
+        tagged(
+            "tool_review_state",
+            &ToolReviewStateRecord {
+                message_id: message_id.to_string(),
+                snapshot_id: snapshot_id.to_string(),
+                state: state.to_string(),
+            },
+        )?,
+    )
+    .with_context(|| format!("append tool review state {}", path.display()))
+}
+
 /// Load the live transcript. A missing file is an empty transcript; unknown
 /// line types and a torn trailing line are skipped, not errors.
 pub fn read_transcript(data_dir: &Path, session_id: &str) -> Result<Vec<MessageRecord>> {
@@ -890,8 +1045,8 @@ pub fn read_transcript(data_dir: &Path, session_id: &str) -> Result<Vec<MessageR
 /// `message_start` and `message_limit` are physical message-line positions,
 /// the same coordinate space as [`TranscriptLayout::message_count`]. Unlike a
 /// sequential scan, the cost here is proportional to the window, not to the
-/// history in front of it. Compaction lines are always returned in full: the
-/// chain is small and the newest element is required for model context.
+/// history in front of it. Bounded reads include the active checkpoint and
+/// checkpoints inside the window, including trailing ones for a tail window.
 pub fn read_transcript_window_with_layout(
     data_dir: &Path,
     session_id: &str,
@@ -928,11 +1083,15 @@ pub fn read_transcript_window_with_layout(
             {
                 picked.push(active);
             }
-            let window_end = layout
-                .message_offsets
-                .get(end.saturating_sub(1))
-                .copied()
-                .unwrap_or(window_start);
+            let window_end = if end == total && end > start {
+                layout.file_len
+            } else {
+                layout
+                    .message_offsets
+                    .get(end.saturating_sub(1))
+                    .copied()
+                    .unwrap_or(window_start)
+            };
             picked.extend(
                 layout
                     .compaction_offsets
@@ -947,14 +1106,27 @@ pub fn read_transcript_window_with_layout(
     };
     // Every offset that has to be visited, in ascending file order, so one
     // forward-only reader can serve both kinds without seeking backwards.
-    let mut wanted: Vec<(u64, bool)> =
-        Vec::with_capacity(end.saturating_sub(start) + active_compactions.len());
+    let mut wanted: Vec<(u64, &str)> = Vec::with_capacity(
+        end.saturating_sub(start)
+            + active_compactions.len()
+            + layout.tool_review_state_offsets.len(),
+    );
     wanted.extend(
         layout.message_offsets[start..end]
             .iter()
-            .map(|offset| (*offset, true)),
+            .map(|offset| (*offset, "message")),
     );
-    wanted.extend(active_compactions.iter().map(|offset| (*offset, false)));
+    wanted.extend(
+        active_compactions
+            .iter()
+            .map(|offset| (*offset, "compaction")),
+    );
+    wanted.extend(
+        layout
+            .tool_review_state_offsets
+            .iter()
+            .map(|offset| (*offset, "tool_review_state")),
+    );
     if wanted.is_empty() {
         return Ok(out);
     }
@@ -968,31 +1140,44 @@ pub fn read_transcript_window_with_layout(
     let mut reader = BufReader::new(file);
     let mut raw = Vec::new();
     let mut line = String::new();
-    for (offset, is_message) in wanted {
-        let kind = if is_message { "message" } else { "compaction" };
+    let mut review_states = Vec::new();
+    for (offset, kind) in wanted {
         let invalid_utf8 = read_layout_line(&mut reader, offset, kind, &mut raw, &mut line)
             .with_context(|| format!("read indexed transcript line in {}", path.display()))?;
         let trimmed = line.trim();
-        if is_message {
-            match binary_storage::read::<MessageRecord>(trimmed) {
+        match kind {
+            "message" => match binary_storage::read::<MessageRecord>(trimmed) {
                 Ok(record) => out.messages.push(record),
-                Err(error) if binary_storage::is_error(&error) => return Err(error),
-                Err(error) if invalid_utf8 => {
+                Err(error)
+                    if binary_storage::is_error(&error) && !binary_storage::is_torn_eof(&error) =>
+                {
+                    return Err(error)
+                }
+                Err(error) if invalid_utf8 || binary_storage::is_torn_eof(&error) => {
                     tracing::warn!(path = %path.display(), %error, "skipping invalid indexed message line");
                 }
                 Err(error) => return Err(error).context("decode indexed transcript message"),
-            }
-        } else {
-            match binary_storage::read::<CompactionRecord>(trimmed) {
+            },
+            "compaction" => match binary_storage::read::<CompactionRecord>(trimmed) {
                 Ok(record) => out.compactions.push(record),
-                Err(error) if binary_storage::is_error(&error) => return Err(error),
-                Err(error) if invalid_utf8 => {
+                Err(error)
+                    if binary_storage::is_error(&error) && !binary_storage::is_torn_eof(&error) =>
+                {
+                    return Err(error)
+                }
+                Err(error) if invalid_utf8 || binary_storage::is_torn_eof(&error) => {
                     tracing::warn!(path = %path.display(), %error, "skipping invalid indexed compaction line");
                 }
                 Err(error) => {
                     return Err(error).context("decode indexed transcript compaction");
                 }
+            },
+            "tool_review_state" => {
+                if let Some(record) = parse_tool_review_state(trimmed, invalid_utf8)? {
+                    review_states.push(record);
+                }
             }
+            _ => unreachable!("layout only indexes supported transcript line kinds"),
         }
         if raw.capacity() > 1024 * 1024 {
             raw = Vec::new();
@@ -1001,6 +1186,7 @@ pub fn read_transcript_window_with_layout(
             line = String::new();
         }
     }
+    apply_tool_review_states(&mut out.messages, &review_states);
     Ok(out)
 }
 
@@ -1027,9 +1213,11 @@ pub fn read_transcript_window(
     let end = message_limit.map(|limit| message_start.saturating_add(limit));
     let mut message_index = 0usize;
     let mut out = TranscriptRead::default();
+    let mut review_states = Vec::new();
     loop {
         line.clear();
-        if read_line_tolerant(&mut reader, &mut raw, &mut line)?.0 == 0 {
+        let (read, invalid_utf8) = read_line_tolerant(&mut reader, &mut raw, &mut line)?;
+        if read == 0 {
             break;
         }
         // Classify by a bounded prefix scan: a full parse here walks every byte
@@ -1046,7 +1234,12 @@ pub fn read_transcript_window(
                 if selected {
                     match binary_storage::read::<MessageRecord>(line.trim()) {
                         Ok(record) => out.messages.push(record),
-                        Err(error) if binary_storage::is_error(&error) => return Err(error),
+                        Err(error)
+                            if binary_storage::is_error(&error)
+                                && !binary_storage::is_torn_eof(&error) =>
+                        {
+                            return Err(error)
+                        }
                         Err(error) => {
                             tracing::warn!(path = %path.display(), %error, "skipping invalid message line");
                         }
@@ -1055,11 +1248,20 @@ pub fn read_transcript_window(
             }
             "compaction" => match binary_storage::read::<CompactionRecord>(line.trim()) {
                 Ok(record) => out.compactions.push(record),
-                Err(error) if binary_storage::is_error(&error) => return Err(error),
+                Err(error)
+                    if binary_storage::is_error(&error) && !binary_storage::is_torn_eof(&error) =>
+                {
+                    return Err(error)
+                }
                 Err(error) => {
                     tracing::warn!(path = %path.display(), %error, "skipping invalid compaction line");
                 }
             },
+            "tool_review_state" => {
+                if let Some(record) = parse_tool_review_state(line.trim(), invalid_utf8)? {
+                    review_states.push(record);
+                }
+            }
             _ => {}
         }
         // A skipped 50 MB line must not leave its capacity attached to every
@@ -1069,6 +1271,7 @@ pub fn read_transcript_window(
             line = String::new();
         }
     }
+    apply_tool_review_states(&mut out.messages, &review_states);
     Ok(out)
 }
 
@@ -1079,6 +1282,8 @@ pub fn read_transcript_with_compactions(
     data_dir: &Path,
     session_id: &str,
 ) -> Result<TranscriptRead> {
+    #[cfg(test)]
+    WHOLE_FILE_READS.with(|reads| reads.set(reads.get() + 1));
     read_transcript_window(data_dir, session_id, 0, None)
 }
 
@@ -1194,6 +1399,8 @@ pub fn update_message(data_dir: &Path, session_id: &str, record: &MessageRecord)
             return Ok(true);
         }
     }
+    #[cfg(test)]
+    WHOLE_FILE_READS.with(|reads| reads.set(reads.get() + 1));
     let raw = match fs::read(&path) {
         Ok(bytes) => match String::from_utf8(bytes) {
             Ok(raw) => raw,
@@ -1587,6 +1794,160 @@ mod tests {
         );
     }
 
+    /// A legal-UTF-8 torn tail terminated by `append_line`'s fix-up becomes a
+    /// complete line that still sniffs as a message. It must be skipped by
+    /// every read path, not fail the session forever (#2298).
+    #[test]
+    fn terminated_torn_prefix_is_skipped_by_every_read_path() {
+        let dir = tempdir().unwrap();
+        append_message(
+            dir.path(),
+            "s1",
+            "2026-07-26T00:00:00Z",
+            &record("m1", "one"),
+        )
+        .unwrap();
+        let path = dir.path().join("sessions").join("s1.jsonl");
+        // Crash mid-append: a legal-UTF-8 JSON prefix without its newline.
+        {
+            let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+            file.write_all(br#"{"type":"message","id":"torn","role":"user""#)
+                .unwrap();
+        }
+        // The next append terminates the torn prefix, "completing" the line.
+        append_message(
+            dir.path(),
+            "s1",
+            "2026-07-26T00:00:00Z",
+            &record("m2", "two"),
+        )
+        .unwrap();
+        let layout = refresh_layout(dir.path(), "s1", TranscriptLayout::default()).unwrap();
+
+        let read = read_transcript_window_with_layout(dir.path(), "s1", &layout, 0, None).unwrap();
+        let ids: Vec<&str> = read.messages.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["m1", "m2"],
+            "the torn prefix must not fail the indexed read"
+        );
+
+        let sequential = read_transcript_window(dir.path(), "s1", 0, None).unwrap();
+        let sequential_ids: Vec<&str> = sequential.messages.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(sequential_ids, ["m1", "m2"]);
+
+        assert_eq!(
+            find_message_position(dir.path(), "s1", &layout, "m2").unwrap(),
+            Some(2),
+            "the reverse scan must not fail on the torn prefix; the torn line \
+             occupies a layout position, and the returned position indexes layout offsets"
+        );
+    }
+
+    /// The binaryStorage variant: a torn encoded line terminated by the fix-up
+    /// classifies as `InvalidStorage`, which previously hard-failed even the
+    /// sequential read path (#2298). Writes keep blocking on it (indistinguishable
+    /// from real corruption, by design), so the fixture is written directly.
+    #[test]
+    fn terminated_torn_encoded_prefix_is_skipped_too() {
+        let dir = tempdir().unwrap();
+        append_message(
+            dir.path(),
+            "s1",
+            "2026-07-26T00:00:00Z",
+            &record("m1", "one"),
+        )
+        .unwrap();
+        let path = dir.path().join("sessions").join("s1.jsonl");
+        let mut body = fs::read_to_string(&path).unwrap();
+        body.push_str(r#"{"type":"message","id":"img","binaryStorage":{"image":"#);
+        body.push('\n');
+        body.push_str(&tagged("message", &record("m2", "two")).unwrap());
+        body.push('\n');
+        fs::write(&path, body).unwrap();
+        let layout = refresh_layout(dir.path(), "s1", TranscriptLayout::default()).unwrap();
+
+        let read = read_transcript_window_with_layout(dir.path(), "s1", &layout, 0, None).unwrap();
+        let ids: Vec<&str> = read.messages.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["m1", "m2"]);
+
+        let sequential = read_transcript_window(dir.path(), "s1", 0, None).unwrap();
+        let sequential_ids: Vec<&str> = sequential.messages.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(sequential_ids, ["m1", "m2"]);
+    }
+
+    /// The write side must match the read side: a terminated torn encoded
+    /// line must not make `append_message` reject the whole file, or the
+    /// session survives reads but can never persist another message (#2298).
+    #[test]
+    fn append_message_succeeds_after_terminated_torn_encoded_prefix() {
+        let dir = tempdir().unwrap();
+        append_message(
+            dir.path(),
+            "s1",
+            "2026-07-26T00:00:00Z",
+            &record("m1", "one"),
+        )
+        .unwrap();
+        let path = dir.path().join("sessions").join("s1.jsonl");
+        let mut body = fs::read_to_string(&path).unwrap();
+        body.push_str(r#"{"type":"message","id":"img","binaryStorage":{"image":"#);
+        body.push('\n');
+        fs::write(&path, body).unwrap();
+
+        append_message(
+            dir.path(),
+            "s1",
+            "2026-07-26T00:00:00Z",
+            &record("m2", "two"),
+        )
+        .expect("a terminated torn encoded prefix must not block writes");
+
+        let layout = refresh_layout(dir.path(), "s1", TranscriptLayout::default()).unwrap();
+        let read = read_transcript_window_with_layout(dir.path(), "s1", &layout, 0, None).unwrap();
+        let ids: Vec<&str> = read.messages.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["m1", "m2"], "the appended message must be readable");
+    }
+
+    /// Corruption that merely contains "EOF while parsing" as a *value* must
+    /// stay a hard error: a complete, newline-terminated message whose
+    /// binaryStorage version field is that string decodes as InvalidStorage on
+    /// main, and must not be silently dropped as a torn prefix (#2298).
+    #[test]
+    fn complete_encoded_line_with_eof_text_value_is_a_hard_error() {
+        let dir = tempdir().unwrap();
+        append_message(
+            dir.path(),
+            "s1",
+            "2026-07-26T00:00:00Z",
+            &record("m1", "one"),
+        )
+        .unwrap();
+        let path = dir.path().join("sessions").join("s1.jsonl");
+        let mut body = fs::read_to_string(&path).unwrap();
+        body.push_str(
+            r#"{"type":"message","id":"bad","binaryStorage":{"version":"EOF while parsing","data":[],"refs":[],"texts":[]}}"#,
+        );
+        body.push('\n');
+        body.push_str(&tagged("message", &record("m2", "two")).unwrap());
+        body.push('\n');
+        fs::write(&path, body).unwrap();
+        let layout = refresh_layout(dir.path(), "s1", TranscriptLayout::default()).unwrap();
+
+        let indexed = read_transcript_window_with_layout(dir.path(), "s1", &layout, 0, None);
+        assert!(
+            indexed.is_err(),
+            "a complete structurally-invalid encoded line must fail the read, \
+             not be skipped as a torn prefix"
+        );
+
+        let sequential = read_transcript_window(dir.path(), "s1", 0, None);
+        assert!(
+            sequential.is_err(),
+            "the sequential read must keep the same hard-error behavior"
+        );
+    }
+
     fn record(id: &str, text: &str) -> MessageRecord {
         MessageRecord {
             id: id.into(),
@@ -1665,6 +2026,48 @@ mod tests {
         let sequential = read_transcript_window(dir.path(), "s1", 7, Some(3)).unwrap();
         let sequential_ids: Vec<&str> = sequential.messages.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, sequential_ids);
+    }
+
+    #[test]
+    fn layout_tail_window_keeps_trailing_compactions_after_restart() {
+        let dir = tempdir().unwrap();
+        append_message(dir.path(), "s1", "now", &record("m1", "one")).unwrap();
+        append_compaction(dir.path(), "s1", "now", &compaction()).unwrap();
+        append_message(dir.path(), "s1", "now", &record("m2", "two")).unwrap();
+        let mut latest = compaction();
+        latest.id = "cp2".into();
+        latest.through_message_id = "m2".into();
+        latest.details = Some(json!({ "generation": 2, "contextTokens": 26_136 }));
+        append_compaction(dir.path(), "s1", "now", &latest).unwrap();
+        let mut final_checkpoint = latest.clone();
+        final_checkpoint.id = "cp3".into();
+        final_checkpoint.details = Some(json!({ "generation": 3, "contextTokens": 20_619 }));
+        append_compaction(dir.path(), "s1", "now", &final_checkpoint).unwrap();
+
+        for _ in 0..2 {
+            let layout = refresh_layout(dir.path(), "s1", TranscriptLayout::default()).unwrap();
+            for start in [0, 1] {
+                let read =
+                    read_transcript_window_with_layout(dir.path(), "s1", &layout, start, Some(100))
+                        .unwrap();
+                assert_eq!(read.compactions.len(), 3);
+                assert_eq!(read.compactions.last().unwrap().id, "cp3");
+                assert_eq!(
+                    read.compactions.last().unwrap().details,
+                    final_checkpoint.details
+                );
+            }
+            let middle =
+                read_transcript_window_with_layout(dir.path(), "s1", &layout, 0, Some(1)).unwrap();
+            assert!(middle.compactions.is_empty());
+            let empty =
+                read_transcript_window_with_layout(dir.path(), "s1", &layout, 1, Some(0)).unwrap();
+            assert!(empty.messages.is_empty());
+            assert!(empty
+                .compactions
+                .iter()
+                .all(|checkpoint| checkpoint.id != "cp2" && checkpoint.id != "cp3"));
+        }
     }
 
     #[test]

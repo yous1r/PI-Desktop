@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/image/readme/logo.png" alt="PI-Desktop" width="108" />
+<img src="docs/public/readme/logo.png" alt="PI-Desktop" width="108" />
 
 # PI-Desktop
 
@@ -12,8 +12,8 @@ Local-first · Model-agnostic · Plugin-powered · macOS / Windows / Linux
 
 <br />
 
-[![Release](https://img.shields.io/github/v/release/vastsa/PI-Desktop?label=release)](https://github.com/vastsa/PI-Desktop/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/vastsa/PI-Desktop/total?label=downloads)](https://github.com/vastsa/PI-Desktop/releases)
+[![Release](https://img.shields.io/github/v/release/yous1r/PI-Desktop?label=release)](https://github.com/yous1r/PI-Desktop/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/yous1r/PI-Desktop/total?label=downloads)](https://github.com/yous1r/PI-Desktop/releases)
 [![Stars](https://img.shields.io/github/stars/vastsa/PI-Desktop?style=flat\&label=stars)](https://github.com/vastsa/PI-Desktop/stargazers)
 [![CI](https://github.com/vastsa/PI-Desktop/actions/workflows/ci.yml/badge.svg)](https://github.com/vastsa/PI-Desktop/actions/workflows/ci.yml)
 [![License](https://img.shields.io/github/license/vastsa/PI-Desktop)](LICENSE)
@@ -21,7 +21,7 @@ Local-first · Model-agnostic · Plugin-powered · macOS / Windows / Linux
 
 <br />
 
-**[Download](https://github.com/vastsa/PI-Desktop/releases/latest)** ·
+**[Download](https://github.com/yous1r/PI-Desktop/releases/latest)** ·
 [Documentation](https://pi-docs.aiuo.net/) ·
 [Build a Plugin](docs/plugin-development.md) ·
 [Screenshots](docs/guide/screenshots.md) ·
@@ -29,7 +29,7 @@ Local-first · Model-agnostic · Plugin-powered · macOS / Windows / Linux
 
 <br />
 
-<img src="docs/image/readme/home.webp" alt="PI-Desktop" width="94%" />
+<img src="docs/public/readme/home.webp" alt="PI-Desktop" width="94%" />
 
 <br />
 
@@ -37,7 +37,9 @@ Local-first · Model-agnostic · Plugin-powered · macOS / Windows / Linux
 
 </div>
 
-> **Current release line: 0.22.x (Early Preview).**
+> **Current fork release line: 0.24.x (stable).**
+
+This fork integrates the upstream 0.24.0 source: staged mode bundles and Goal controls, paired LAN WebUI, round-based review, and the expanded plugin launcher. It keeps the floating personal todo board, local and SSH workspace terminals, on-demand SSH Host preparation, and private-CA support for user MCP. See [fork behavior and upgrade notes](docs/guide/fork.md).
 
 ---
 
@@ -325,7 +327,7 @@ Workers are full PI-Desktop sessions:
 
 <td width="50%">
 
-<img src="docs/image/readme/session-orchestrator-overview.png" alt="Session Orchestrator" />
+<img src="docs/public/readme/session-orchestrator-overview.webp" alt="Session Orchestrator" />
 
 <p align="center"><sub>Coordinate multiple Worker Sessions from one parent Session</sub></p>
 
@@ -333,7 +335,7 @@ Workers are full PI-Desktop sessions:
 
 <td width="50%">
 
-<img src="docs/image/readme/session-orchestrator-worker.png" alt="Worker Session" />
+<img src="docs/public/readme/session-orchestrator-worker.webp" alt="Worker Session" />
 
 <p align="center"><sub>Each Worker remains a full, inspectable Session</sub></p>
 
@@ -379,6 +381,24 @@ You can:
 
 ---
 
+## Continue from your phone
+
+Leave PI-Desktop running and pick up the same work from a phone, tablet, or another computer's browser on the same network.
+
+* Turn on **Settings → System → LAN WebUI** — it is off by default
+* Pair a browser by scanning a QR code or entering a one-time 6-digit code
+* Browse, search, and organize projects and sessions
+* Start a new session, send messages with files or images, queue prompts, or stop generation
+* Use **Attach files** in the composer; up to 5 files, 10 MiB each and 20 MiB per message
+* Switch the model for the next turn and answer the agent's ordinary questions
+* Remove a paired device or turn the service off at any time
+
+In **Settings → System → LAN WebUI → Devices**, turn on **Tool approvals** beside a trusted device. That browser can choose **Allow once** or **Deny** for Bash, Write, and Edit requests in work it started. Plan / Goal approvals stay on Desktop. Using the WebUI never switches the project or session open on Desktop.
+
+> **LAN only.** Traffic uses plain HTTP on your local network. PI-Desktop never opens router ports or sets up a tunnel.
+
+---
+
 ## See what the agent is doing
 
 <table>
@@ -386,7 +406,7 @@ You can:
 
 <td width="50%">
 
-<img src="docs/image/readme/chat_en.png" alt="PI-Desktop Session" />
+<img src="docs/public/readme/chat_en.webp" alt="PI-Desktop Session" />
 
 <p align="center"><sub>Persistent Sessions instead of disposable chats</sub></p>
 
@@ -394,7 +414,7 @@ You can:
 
 <td width="50%">
 
-<img src="docs/image/readme/model_en.png" alt="PI-Desktop Model" />
+<img src="docs/public/readme/model_en.webp" alt="PI-Desktop Model" />
 
 <p align="center"><sub>Switch models and reasoning levels inside the Session</sub></p>
 
@@ -406,7 +426,7 @@ You can:
 
 <td width="50%">
 
-<img src="docs/image/readme/plugins_en.png" alt="PI-Desktop Plugins" />
+<img src="docs/public/readme/plugins_en.webp" alt="PI-Desktop Plugins" />
 
 <p align="center"><sub>A plugin marketplace that extends both the agent and the desktop</sub></p>
 
@@ -414,7 +434,7 @@ You can:
 
 <td width="50%">
 
-<img src="docs/image/readme/addmodel_en.png" alt="PI-Desktop Providers" />
+<img src="docs/public/readme/addmodel_en.webp" alt="PI-Desktop Providers" />
 
 <p align="center"><sub>Connect your own provider, gateway, or local model</sub></p>
 
@@ -562,7 +582,7 @@ Agent / Plan / Goal
 
 <div align="center">
 
-### [Download PI-Desktop →](https://github.com/vastsa/PI-Desktop/releases/latest)
+### [Download PI-Desktop →](https://github.com/yous1r/PI-Desktop/releases/latest)
 
 **macOS · Windows · Linux**
 
@@ -577,7 +597,7 @@ Agent / Plan / Goal
 | Windows  | x64           | Installer / `.zip`                      |
 | Linux    | x64 / ARM64   | `.AppImage` / `.deb` / `.rpm` / `.asar` |
 
-macOS releases are signed with a Developer ID certificate and notarized by Apple.
+Official upstream macOS releases are signed and notarized. The fork tag release workflow skips macOS signing and publication; see the [release runbook](docs/spec/06-delivery/06-release-runbook.md#43-github-tag-and-manual-workflow).
 
 <details>
 <summary><strong>Linux Compatibility</strong></summary>
@@ -653,7 +673,7 @@ Plugins can be created and loaded directly as Development Plugins.
 #### Start
 
 ```bash
-git clone https://github.com/vastsa/PI-Desktop.git
+git clone https://github.com/yous1r/PI-Desktop.git
 cd PI-Desktop
 
 pnpm install
@@ -744,7 +764,7 @@ See [LICENSE](LICENSE) for details.
 
 <div align="center">
 
-<img src="docs/image/readme/logo.png" alt="PI-Desktop" width="72" />
+<img src="docs/public/readme/logo.png" alt="PI-Desktop" width="72" />
 
 ## PI-Desktop
 
@@ -754,7 +774,7 @@ See [LICENSE](LICENSE) for details.
 
 <br />
 
-**[Download](https://github.com/vastsa/PI-Desktop/releases/latest)** ·
+**[Download](https://github.com/yous1r/PI-Desktop/releases/latest)** ·
 [Documentation](https://pi-docs.aiuo.net/) ·
 [Build a Plugin](docs/plugin-development.md)
 

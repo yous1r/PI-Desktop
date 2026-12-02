@@ -135,11 +135,10 @@ After implementation (or alongside it):
   rerun when the landed executable content changed. Any required suite not run
   is recorded with its reason, alternative validation, and remaining risk;
   delivery remains incomplete until that gate passes.
-- [ ] Hosting-platform E2E jobs that start before the remote merge were observed
-  and reported but do not replace the local `main` gate; a post-merge rerun
-  happened when the landed executable content differs from the commit the gate
-  ran on. Dispatch or rerun follows the hosting platform's or repository
-  workflow's requirements.
+- [ ] Task-candidate E2E ran in the dedicated worktree. Hosting-platform E2E
+  checked the PR integration candidate before the remote merge; an older
+  result was not treated as sufficient when the candidate tree changed. No
+  temporary merge into local `main` was used to run either gate.
 
 ---
 

@@ -1,4 +1,55 @@
-# 04. Data Storage (Schema v27)
+# 04. Data Storage (Schema v36)
+
+The Shared TypeScript schema version mirrors the current Rust storage version.
+Changing the storage schema does not by itself change the IPC protocol version.
+
+## Schema 27 through 36 upgrade chain
+
+Rust host-core owns upgrades. A fresh database uses the complete v36 schema;
+existing supported profiles run every applicable migration in order. Keep the
+source-version backup before mutating a populated database. Do not reset the
+profile or manually lower `PRAGMA user_version` to retry or roll back an upgrade.
+
+| Step | Change |
+| --- | --- |
+| 27 → 28 | Reconcile project path aliases by native filesystem identity. |
+| 28 → 29 | Add mode snapshots, runs, gate results and session snapshot references. |
+| 29 → 30 | Add active elapsed time and queued Goal intent; also apply the project-path repair for v29 profiles that skipped v28. |
+| 30 → 31 | Persist structured completion reports and widen the run wait-reason check. |
+| 31 → 32 | Remove the legacy builtin-only session-mode constraint. |
+| 32 → 33 | Retire the obsolete independent Goal snapshot trigger and repair any remaining builtin-only mode constraint. |
+| 33 → 34 | Add the reported context-window model metadata. |
+| 34 → 35 | Persist per-turn permission ceilings, preserving conservative admission for legacy queue rows. |
+| 35 → 36 | Add ordered session-collaboration completion batches. |
+
+A previously released fork could upgrade directly from v27 to v29, so v29
+alone is not proof that the path repair ran. The v29 upgrade must run the
+same idempotent, backed-up reconciliation before advancing to v30, without
+recreating mode tables or overwriting their rows. An upstream v29 profile
+that has already reconciled must also remain intact. Preserve sessions,
+schedules, project memory, queues and mode data; a failed repair must not
+advance the version or leave partial ownership changes. Unavailable roots are
+handled by the same conservative reconciliation rules as in the normal path.
+
+### Project path aliases (#2148)
+
+The v27-to-v28 upgrade creates a verified database backup and atomically merges
+case/separator spellings that native filesystem resolution identifies as the
+same local directory. Prefer a row with sessions, then the latest last-opened
+time and lowest id. Rebind every session and schedule before deleting duplicate
+rows; retain pinned state, the earliest creation and latest opening timestamps,
+and update the current project id. Transcript files are never rewritten or
+deleted by this repair. Original path-keyed memory records remain intact; a
+missing canonical memory record inherits the preferred row's value.
+
+Upsert, listing and removal repeat this reconciliation for directories that
+become available after startup. Missing directories retain their normalized
+spelling until resolution proves an alias. Do not lowercase all Windows/macOS
+paths: case-sensitive directories/volumes remain distinct, remote project ids
+are opaque, and a retargeted symlink must not redirect stored ownership.
+After reconciliation, removal prefers an exact stored path before filesystem
+canonicalization. Existing busy checks and permanent-deletion confirmation apply
+to the resulting unified project and all of its sessions.
 
 
 ### Lossless tool-image storage (#1868)
@@ -71,6 +122,22 @@ with sessions is omitted from `detachedPaths` and remains readable as a standalo
 legacy group; removing a root from group membership never deletes sessions or files.
 Existing path projects are projected as legacy single-root groups at read time;
 their path-scoped memory and filesystem instructions remain readable.
+Replacing the sole root of a legacy or stored single-root group is an explicit
+project relocation, not a detach, only when the old root no longer exists on
+disk. The host retains the original project id and updates its canonical path
+in the same transaction as the group edit, moves the old path's
+`projectMemory` key and bound scheduled-task `workspacePath`, and absorbs only
+an empty target project row. Existing chats and scheduled tasks therefore
+retain their owner. A target that already owns chats, tasks, or memory blocks
+the edit without changing either project. When the old root still exists, the
+edit is an ordinary swap: the old project keeps its chats, tasks, and memory
+and stays readable as a standalone project. The two-step repair (#1869) is
+covered too: after the replacement was first saved next to the missing root,
+an edit that leaves only the replacement relocates the missing root's project
+onto it when exactly one removed root is missing on disk and owns chats, tasks,
+or memory and the replacement's project owns none; the stored group id is kept.
+Otherwise, and for removed roots that still exist, multi-root detachment keeps
+the existing standalone-project behavior.
 5. **Plan/Goal checkpoints are immutable host artifacts** with recorded path,
    hash, and size; the existing approval row also carries execution fields.
    Startup interruption is the process-epoch fence and no work is replayed.
@@ -90,7 +157,7 @@ or transcript format change is required.
 
 ### User-selected storage location (issue #1213)
 
-Settings → General → Storage can select an empty directory on a different
+Settings → System → Storage can select an empty directory on a different
 volume. A selected directory contains `data/` (the complete host/application
 profile) and `browser/` (Chromium default and persistent plugin/browser session
 state). The existing default directories remain unchanged until the user
@@ -250,7 +317,8 @@ This does not change the SQLite schema or transcript retention.
 
 ### 2.0 Message-owned review snapshots (ADR 0043)
 
-Successful workspace `Write`/`Edit` tool results carry the bounded
+Successful authorized `Write`/`Edit` tool results, including scratch,
+visualization and approved external paths, carry the bounded
 `details.review` record described in [03-tools-and-permissions](03-tools-and-permissions.md).
 The transcript JSONL is the durable index for the visible card; the previous
 bytes and hashes live outside the workspace in
@@ -258,6 +326,24 @@ bytes and hashes live outside the workspace in
 snapshot directory with `session.delete` and sweeps directories whose session
 no longer exists at startup. A snapshot is never inferred from Git, so a later
 commit does not remove historical review evidence.
+
+Review rollback state is persisted as a small append-only `tool_review_state`
+line (`messageId`, `snapshotId`, `state`) in the live transcript. It changes no
+message position, `seq`, `turn_id`, search text, or message count. Readers apply
+the latest state for the matching tool message and snapshot after decoding the
+selected messages, including bounded windows and nested-tool navigation.
+Repeated acknowledgements of the same state append nothing. Resolving the
+target scans cached message identities and decodes only its record; historical bodies
+are not materialized as a session-wide `UiMessage` array.
+
+The transcript layout separately indexes state-line offsets. Its disposable
+disk-cache version is 3; older caches are rebuilt from the JSONL source. A
+deliberate rewrite or revision archive stores the effective state in its message
+payload, so no mutation log is needed to restore that payload. The snapshot's
+own metadata continues to guard repeated rollback. Older app versions that
+ignore this additive line type can show the previous card state until it is
+folded into a rewritten message; they still enforce the snapshot rollback guard.
+No SQLite schema or RPC contract changes are involved.
 
 ### 2.1 Transcript files (D119)
 
@@ -269,6 +355,7 @@ per message; `seq` is implied by line order:
 {"type":"message","id":"m1","role":"user","createdAt":"…","blocks":[{"type":"text","text":"…"}]}
 {"type":"message","id":"m2","role":"tool","toolName":"Write","blocks":[{"type":"tool_call","callId":"c1","args":{},"result":{},"status":"success"}]}
 {"type":"message","id":"m3","role":"assistant","createdAt":"…","blocks":[{"type":"thinking","text":"…"},{"type":"text","text":"…"}],"meta":{"usage":{},"modelId":"…"}}
+{"type":"tool_review_state","messageId":"m2","snapshotId":"snapshot-1","state":"rolledBack"}
 {"type":"compaction","id":"cp1","summary":"…","firstKeptMessageId":"m2","throughMessageId":"m3","tokensBefore":917000,"retainedTail":[…],"providerId":"…","modelId":"…","createdAt":"…"}
 ```
 
@@ -282,6 +369,31 @@ persisted before its preceding declaration; a surviving following anchor takes
 precedence, then a preceding anchor, then the record's continuation position.
 Forks remap surviving anchor IDs. Normal system notices remain visible; internal
 model-state rows do not produce transcript bubbles or search text.
+
+Assistant rows may carry `meta.providerReplay = { version: 1, blocks: [...] }`
+(#1972). Each block is `{ type: "thinking", length, signature?, redacted? }` or
+`{ type: "text", length, signature? }` in content order; `length` counts UTF-16
+units of that block's text inside the row's concatenated `thinking` or answer
+text, which are not duplicated here. The signatures are the provider replay
+data pi-ai keeps on content blocks (Anthropic thinking signatures and redacted
+payloads, Responses reasoning items and message ids, Gemini thought signatures,
+Completions reasoning field names). The field is written only when a block
+carries one, is never rendered or searched, and needs no migration; older
+builds ignore it. When a runtime is rebuilt from the transcript, the row's
+blocks are restored with their signatures so the replayed request matches the
+live one and keeps the provider prompt cache. If the stored lengths no longer
+add up to the row's text, or the reasoning text was cleaned on replay, the row
+falls back to the plain thinking-and-text rebuild.
+
+`meta.providerReplay.toolCalls = [{ id, signature }]` keeps the signature a
+provider put on a function call (Gemini `thoughtSignature`), keyed by the tool
+call id. The calls are rebuilt from their tool rows, which carry the same id,
+and get their signature back; this does not depend on the text lengths. A
+call-only reply that carries such signatures is persisted even though it has no
+text. pi-ai still drops a signature whose row came from a different provider or
+model. A row whose serialized replay data exceeds 64 KiB is stored without it
+and uses the plain rebuild, so opaque payloads cannot grow the transcript
+without bound.
 
 Compaction details may include one `systemMessageJson` checkpoint. It replaces old
 system updates in the retained tail and is restored before the summary. These
@@ -369,7 +481,9 @@ Rules:
   message. When the bound model requires DeepSeek-style reasoning replay,
   `details.retainedReasoning` may hold a bounded list of prior thinking turns
   (text + thinking only) so post-compaction Completions requests can echo
-  usable reasoning without restoring tool-call pairs (ADR 0256 / #296). If the active message crossed the retention limit it is stored in
+  usable reasoning without restoring tool-call pairs (ADR 0256 / #296). Only
+  completed turns are harvested: an `error`, `aborted`, or `deferred` assistant
+  is left out, as it is from the rebuilt context. If the active message crossed the retention limit it is stored in
   marked, truncated form; the original message lines stay complete and
   authoritative for UI/diagnostics. An automatic compaction failure may store
   `details.fallback = "retained_tail"` and a short recovery summary instead of
@@ -469,11 +583,22 @@ plugin's private data directory; the host settings schema does not change.
 New config domains (e.g. MCP servers) start as a namespace; they graduate to
 tables only when they need relations or indexes.
 
+#### Renderer review display preference
+
+The native Review context-line choice is stored as `1`, `3` or `5` under
+renderer localStorage key `pi.desktop.reviewContextLines`. It is shared across
+conversations and projects in the same application profile, survives panel and
+application reopening, and is not synchronized across devices. Missing, invalid
+or unreadable values fall back to 3; failed writes do not block the current
+view. Reading the preference does not rewrite storage. This presentation-only
+key does not change database schemas, transcript evidence or saved context hunks.
+
 #### Renderer sidebar preferences (D093)
 
-Sidebar organization is non-authoritative presentation state stored
-best-effort under renderer localStorage key
-`pi.desktop.sidebarPreferences`:
+Sidebar organization is non-authoritative presentation state. Main keeps an
+atomic `sidebar-preferences.json` backup in the selected app data root;
+renderer localStorage key `pi.desktop.sidebarPreferences` supplies first paint.
+See [sidebar layout recovery](../../adr/sidebar-layout-recovery.md).
 
 ```ts
 type SidebarPreferences = {
@@ -505,9 +630,16 @@ type SidebarPreferences = {
   Missing or invalid values fall back to stable path order; pinned and archived
   priority remains applied before manual order. Session `manual`/`order` remain
   compatibility fields and are not exposed by the sidebar.
-- Missing, malformed, or unwritable preferences fall back to empty metadata,
-  `recent`, archived hidden, and the host-selected project. Preference failure
-  never blocks a host operation.
+- Restore the application backup before bootstrap persists the selected Project.
+  Without a backup, migrate a valid legacy cache, including an explicitly empty
+  tab list. Only if neither copy is valid, recover registered Projects from
+  `projects.list`. Existing valid layouts never reopen intentionally closed tabs.
+- An unreadable backup must not be replaced with empty startup state; a failed
+  catalog read must not persist an empty recovery result. Writes are limited to
+  2 MiB, flushed and atomically renamed through dedicated trusted-Main-frame IPC.
+  Project/Session/Workspace authority remains with Rust. Offline storage
+  relocation remaps internal retained paths and Project metadata keys while
+  preserving external Projects and display labels.
 - The record never contains transcript content, tool arguments, provider
   configuration, or secrets. Clearing it changes presentation only.
 - `openProjectPaths` retains sidebar tabs. The selected workspace remains
@@ -597,6 +729,7 @@ CREATE TABLE models (
   source            TEXT NOT NULL DEFAULT 'user',  -- bundled | discovered | user
   capabilities_json TEXT NOT NULL DEFAULT '[]',
   context_window    INTEGER,
+  reported_context_window INTEGER,
   max_output_tokens INTEGER,
   deprecated        INTEGER NOT NULL DEFAULT 0,
   discovery_state   TEXT CHECK (discovery_state IN ('published', 'unlisted')),
@@ -608,6 +741,10 @@ CREATE TABLE models (
 Refresh (spec 13 §6/§9) upserts `discovered` rows and **never overwrites
 `source='user'`** rows. Recent-model MRU stays in `kv(cache)` — it is a
 bounded display list, not relational data.
+
+Schema v34 adds nullable `models.reported_context_window` for a limit explicitly
+reported by the endpoint. The backed-up migration preserves the display cache
+and leaves the new field unknown until the next successful discovery refresh.
 
 Schema v25 adds nullable `discovery_state`, distinct from metadata deprecation.
 The v24 upgrade backs up first, adds the field transactionally, and marks
@@ -781,11 +918,21 @@ CREATE TABLE turns (
   output_tokens INTEGER NOT NULL DEFAULT 0,
   usage_json    TEXT,                            -- full provider usage (cached breakdown, …)
   started_at    INTEGER NOT NULL,
-  ended_at      INTEGER
+  ended_at      INTEGER,
+  permission_ceiling TEXT CHECK (permission_ceiling IN ('ask', 'accept-edits', 'auto'))
 );
 CREATE INDEX idx_turns_session ON turns(session_id, started_at DESC);
 CREATE INDEX idx_turns_ended_at ON turns(ended_at DESC);
 ```
+
+`permission_ceiling` (schema v35) is the remote permission ceiling a turn was
+admitted under (remote-control security §4.3), written by `session.beginTurn`
+when its caller passes `permissionCeiling`. Every tool decision that names the
+turn, or that names none while the turn is the session's running turn, uses the
+stricter of the current session mode and this ceiling. The row keeps it after
+the turn ends so delegated work started by the turn stays bound. NULL means no
+ceiling. A ceiling that cannot be recorded ends the new turn with
+`PERMISSION_CEILING_UNAVAILABLE` and the turn never runs.
 
 ### 4.6a plan_approvals — immutable checkpoint and execution fields (schema v11)
 
@@ -888,7 +1035,9 @@ CREATE TABLE turn_queue (
   position         INTEGER NOT NULL,
   priority         INTEGER,
   voice_origin_json TEXT,
-  created_at       INTEGER NOT NULL
+  created_at       INTEGER NOT NULL,
+  start_goal       INTEGER NOT NULL DEFAULT 0 CHECK (start_goal IN (0, 1)),
+  permission_ceiling TEXT CHECK (permission_ceiling IN ('ask', 'accept-edits', 'auto'))
 );
 CREATE INDEX idx_turn_queue_session ON turn_queue(session_id, position);
 CREATE UNIQUE INDEX idx_turn_queue_idempotency
@@ -945,7 +1094,7 @@ The row content is bounded at 500 Unicode scalar values, contains no NUL, and
 is trimmed before storage. TodoWrite is the only writer; renderer and sidecar
 code access this state through host RPC.
 
-### 4.6c session collaboration ledger — Host-owned delivery state (schema v16)
+### 4.6c session collaboration ledger — Host-owned delivery state (schema v16; batching v36)
 
 ```sql
 CREATE TABLE session_collaboration_links (
@@ -980,8 +1129,13 @@ CREATE TABLE session_collaboration_messages (
   UNIQUE(plugin_id, source_session_id, idempotency_key)
 );
 
-CREATE UNIQUE INDEX idx_session_collaboration_turn
-  ON session_collaboration_messages(turn_id) WHERE turn_id IS NOT NULL;
+CREATE TABLE completion_batch_members (
+  arrival INTEGER PRIMARY KEY,
+  receipt_id TEXT NOT NULL UNIQUE REFERENCES session_collaboration_messages(id) ON DELETE CASCADE,
+  batch_id TEXT NOT NULL
+);
+CREATE UNIQUE INDEX idx_collaboration_single_turn ON session_collaboration_messages(turn_id)
+  WHERE turn_id IS NOT NULL AND kind <> 'completion';
 CREATE UNIQUE INDEX idx_session_collaboration_receipt
   ON session_collaboration_messages(reply_to_message_id)
   WHERE kind = 'completion';
@@ -997,7 +1151,7 @@ CREATE UNIQUE INDEX idx_session_collaboration_receipt
   receipt outlive a deleted sender. Read projections therefore report such
   references with `available: false` instead of dropping the row.
 - `turn_queue.session_message_id` binds a queued Agent Host admission to its
-  ledger row. A retry with the same `(plugin_id, source_session_id,
+  ledger row or stable completion batch key. A retry with the same `(plugin_id, source_session_id,
   idempotency_key)` returns the original delivery; changing its target, body,
   kind, or callback flag fails with `IDEMPOTENCY_CONFLICT`.
 - A callback is a `kind = 'completion'` row with
@@ -1005,6 +1159,10 @@ CREATE UNIQUE INDEX idx_session_collaboration_receipt
   index and the host settlement transaction make callback creation
   at-most-once. Callback bodies contain a bounded result/error projection; the
   original target transcript remains the full source of truth.
+  Compatible, unclaimed callbacks to the same target can share a queue entry
+  and a turn. Membership records preserve each receipt's id and durable arrival
+  order. The queue preview can change until the transaction that claims the
+  batch; a later receipt cannot change already claimed input.
 - The host snapshots the sender's effective permission ceiling and rejects a
   target whose current effective mode exceeds it. Autonomous chains decrement
   `remaining_hops`; completion rows cannot create another automatic callback.
@@ -1505,6 +1663,11 @@ sweep promotes a leftover checkpoint whose final row never landed: as
 `aborted` turn. `completed`/`error` endTurn does not delete an unindexed
 checkpoint. A user Stop does not touch the checkpoint, because the runtime's
 own aborted final row is still on its way and removes it on arrival.
+Checkpoint writes are serialized per session even across message settlement:
+forgetting a pending snapshot does not cancel or release an already issued RPC.
+Shutdown drains both pending snapshots and unfinished writes before disposing
+the host. A final-message flush stays scoped to that message; later replies keep
+the streaming throttle, and other sessions can save independently.
 Electron handshake awaits the outbox drain before a cold `session.get`.
 Renderer-side Stop never rewrites a transcript that has a
 started reply (spec 01 §5.3); its only rewrite is the undo of an unanswered
@@ -1542,6 +1705,11 @@ prefix length those offsets describe. Serving a window seeks to its first
 selected line instead of parsing the history in front of it, so the common
 cached read is proportional to the requested page. Consequences:
 
+- A bounded tail page includes checkpoints appended after its last message,
+  so reopening a just-compacted session returns the newest checkpoint and its
+  context estimate. Middle pages retain the active checkpoint and only those
+  within their message offsets; they do not load the complete chain (#2163).
+
 - The layout is derived data, cached in memory and, when reliable file identity
   is available, in the sibling `<sessionId>.jsonl.layout` file. Unix uses the
   device and inode; Windows uses the volume serial number and file ID. If the
@@ -1552,8 +1720,15 @@ cached read is proportional to the requested page. Consequences:
   prefix before reuse. Missing, old, unknown, corrupt, or mismatched caches are
   ignored and rebuilt from the JSONL source. Cache read/write failures are
   diagnostic only and do not make the session unreadable.
-- A matching identity and complete prefix permits append-only incremental
-  scanning. A transcript rewrite invalidates both in-memory and disk layouts
+- Format 3 additionally caches parsed message identities, with malformed rows
+  retaining an unresolved identity for explicit validation on point reads.
+  A cold scan parses each identity once; cached identity lookup reads only the
+  selected message line and verifies its ID before returning its position.
+- Reuse requires a matching identity and modification/change-time generation.
+  Host-owned appends from that proven generation extend an in-memory prefix
+  incrementally. A lagging disk cache or an unknown change forces a rescan,
+  including an equal-length ID edit followed by append. A transcript rewrite
+  invalidates both in-memory and disk layouts
   only after its atomic replacement succeeds; delete also removes both. Cache
   invalidation stays in transcript rewrite/delete ownership, not the generic
   atomic-swap helper used by unrelated files.
@@ -1706,6 +1881,16 @@ truncating at a guessed position.
   session `/fast` switch, defaulting to `0` for every existing session. Forks
   copy it; scheduled runs and delegated workers start at `0`. The migration
   keeps a v26 backup.
+- **Schema v35 is additive.** It adds nullable `turns.permission_ceiling` and
+  `turn_queue.permission_ceiling` (ADR turn-permission-ceiling). Existing turns
+  keep NULL. A queue entry persisted before v35 recorded its admitted mode but
+  not whether a ceiling bound it, so the migration uses that mode (`ask` for an
+  unrecognized value) as its ceiling: a restored remote entry cannot start
+  broader than it was admitted. The migration keeps a v34 backup.
+- **Schema v36** records ordered completion batch membership and permits
+  multiple completion receipts to share one turn. Migration backs up v35 and
+  registers existing receipts as singletons without rewriting transcript text,
+  changing queue identities, or replaying settled work.
 - **Schema v14 is additive.** It adds nullable `sessions.deleted_at`, the
   partial deletion index, and `session_import_origins`. Existing sessions stay
   active and have no origin rows. The migration runs in the same guarded
@@ -1881,6 +2066,17 @@ and host error, so one unclassifiable head cannot starve every session's writes
 (D656). A restarted host is a new generation and retries the head at once.
 Quarantined appends are never replayed automatically, and `session.delete`
 drops that session's quarantined appends too.
+Before archiving, the outbox saves the rejection reason, timestamp, and a
+unique transfer ID with the queued snapshot. It removes that snapshot only
+after the dead-letter file has been replaced successfully. On restart, a
+pending transfer finishes using the same ID, even without a host. A later
+enqueue with the same message key remains independent.
+Every outbox and dead-letter snapshot, including an empty array, is written
+to its sibling temporary file before replacing the committed file by rename.
+Interrupted writes leave the previous committed snapshot readable; a failed
+replacement rejects the persistence operation instead of reporting success.
+This prevents process termination during clearing from truncating recovery
+files. Existing corrupt files still fail closed without rewriting their bytes.
 When the 1024-entry cap remains
 full after a flush attempt, enqueue logs the rejected key/session and rejects;
 it does not report that entry as queued. Generic foreign-key errors are not
@@ -2021,10 +2217,27 @@ Collapsed state is never persisted. Main retains drafts across widget reload;
 only successful Host acknowledgements are labelled saved. See
 [personal todo ADR](../../adr/global-floating-personal-todos.md).
 
+## Round review reader
+
+New native review snapshots may include a bounded `contexts.json` containing
+only 1/3/5-line context hunks and optional execution-root/context-availability
+metadata. No complete after-image or full-file context cache is written. Existing `before` bytes
+and post-tool hashes retain their rollback roles. Extended context never reads
+current workspace bytes; legacy snapshots without the preview remain readable
+and report that extended context is unavailable. No database schema change or
+second capture store is introduced; normal session-owned cleanup applies.
+
+Preview computation removes identical line prefixes/suffixes before allocating
+its LCS matrix, then reattaches those equal lines to preserve original hunk
+coordinates and finite context. The existing 512 KiB-per-image, 4000-total-lines
+per side, 2,000,000-middle-cell, and context serialization caps are unchanged.
+This affects new captures only; missing historical previews are not reconstructed
+from current disk contents.
+
 ## User-defined mode runs (schema 29)
 
-ADR `mode-definitions` upgrades this fork from schema 27 directly to schema 29
-(and accepts upstream schema 28). It backs up the actual source schema before adding `mode_snapshots`, `mode_runs`, `mode_gate_results` and
+The v28-to-v29 migration backs up the database before adding `mode_snapshots`,
+`mode_runs`, `mode_gate_results` and
 `sessions.mode_snapshot_hash`. Existing sessions and Plan approvals are retained.
 Mode ids remain in `sessions.mode`; `chat` still normalizes to `plan`.
 
@@ -2034,5 +2247,78 @@ Gate results record the stage, action, outcome and bounded evidence. At most
 one open run exists per session. Restart clears in-flight claims and pauses
 those runs without replaying work. Deleting a session cascades its run records.
 
-Host-started turns evaluate Auto as Accept edits. A run's original snapshot
-remains authoritative even when its source file changes.
+Host-started staged turns, including builtin Goal, evaluate Auto as Accept edits.
+An existing run retains its definition snapshot when the source changes or its
+input preference returns to Agent.
+
+### Active elapsed time and queued Goal intent (schema 30)
+
+The backed-up, transactional v29-to-v30 migration adds `mode_runs.elapsed_ms`
+(nonnegative safe integer, default 0), `mode_runs.active_since_ms` (nullable epoch
+milliseconds), and `turn_queue.start_goal` (boolean integer, default 0).
+Fresh databases use the same column definitions. Existing rows and queue order
+are preserved; old timestamps are never interpreted as active work.
+
+Run saves checkpoint the persisted clock under the same revision CAS. Running
+time accumulates; waiting, pause, budget exhaustion, completion and stop freeze
+it. Repeated settlement cannot charge twice. Startup pauses Running rows even
+between claims, clears active intervals, keeps only checkpointed elapsed time,
+and does not count offline time or replay execution.
+
+`start_goal` is explicit new-Goal input intent, not an execution permission.
+It round-trips with the existing queue identity and participates in idempotency;
+legacy queue rows remain ordinary input. Restored work is still held until a
+controller attaches. Replacement preserves old run accounting independently.
+
+### Structured completion reports (schema 31)
+
+A backed-up transactional v30-to-v31 migration adds nullable
+`mode_runs.completion_report_json`. Fresh databases and upgrades through earlier
+mode migrations use the same structure; an already-present column is retained.
+Existing elapsed time, Goal queue intent, accounting and immutable snapshots
+are preserved. The migration backup precedes the column and version stamp.
+The existing wait-reason CHECK is widened transactionally by a lossless table
+replacement. All columns, indexes, triggers and child gate rows are retained;
+foreign keys are checked and enforcement restored, including on rollback.
+
+The optional wire `completionReport` retains the last bounded model-submitted
+criterion outcomes, evidence, remaining work and blocker reason. It is not an
+independent verification of their truth. Missing legacy reports remain absent.
+The report is saved under the existing run revision CAS with its gate/state
+transition. A blocked report stores `waiting/blocked`, not `finished`; settlement
+releases the claim without autonomous continuation. Startup retains that wait
+and report rather than replaying work. A completed report never bypasses gates.
+
+### Custom session mode identifiers (schema 32)
+
+The backed-up transactional v31-to-v32 migration removes a retained builtin-only
+`sessions.mode` CHECK so upgraded databases accept the same validated custom mode
+ids as fresh databases. It preserves the actual table's other columns and checks,
+all session data, indexes, triggers, views, and referencing child records. Foreign
+keys are checked before commit; connection settings are restored on success or
+rollback. An already-unconstrained table is not rebuilt, and reopening schema 32
+does not repeat the migration. Earlier supported mode schemas upgrade through
+their existing migrations first. Host mode-id, snapshot, and permission validation
+is unchanged. Older binaries reject schema 32; rollback uses the retained
+`pi.sqlite.v31.bak` rather than deleting user data.
+
+### Retired independent Goal storage (schema 33)
+
+Before the v32-to-v33 transaction, the Host verifies a `pi.sqlite.v32.bak`
+backup. The transaction retires only the obsolete
+`turn_execution_snapshot` trigger from the withdrawn independent Goal
+implementation. Its `turn_execution`, `goal_turns`, and `session_goals` tables,
+records, indexes, and other triggers remain intact; no new turns are written to
+that archived execution ledger. A custom mode can then start and finish a turn
+without being copied into its builtin-only mode CHECK.
+
+That historical candidate also used schema 32. The new migration therefore
+checks the actual sessions definition again and reuses the schema-32 repair
+when its builtin-only CHECK remains. Already-unconstrained sessions are not
+rebuilt. Foreign-key validation precedes commit, failures roll back both the
+trigger retirement and any table replacement, and connection PRAGMAs are
+restored on all exit paths. Earlier supported versions follow their existing
+upgrade chain first. Reopening schema 33 does not repeat the repair or replace
+the backup. Mode snapshots, permissions, and staged-run contracts are unchanged.
+Older Host binaries reject schema 33; retain the compatible backup rather than
+deleting application data or manually lowering the version marker.

@@ -357,6 +357,22 @@ test("a compaction row divides the transcript right after the message it covers"
   assert.equal(entries[2].mark.id, "cp-1");
 });
 
+test("checkpoint reuse observes a backfilled summary and its recorded metadata", () => {
+  const messages = [message("anchor", "user", "Start")];
+  const live = mark("checkpoint", "anchor");
+  const project = (mark) => buildTranscriptEntries(messages, [mark]).entries;
+  let previous = project(live);
+  let checkpoint = live;
+  for (const change of [{ summary: "One" }, { summary: "Two" }, { modelId: "model-a" },
+    { providerId: "provider-a" }, { createdAt: "2026-11-28T14:32:00Z" }]) {
+    checkpoint = { ...checkpoint, ...change };
+    const next = reuseTranscriptEntries(previous, project(checkpoint));
+    assert.deepEqual(next[1].mark, checkpoint);
+    assert.equal(next[0], previous[0], "unrelated history should stay settled");
+    previous = next;
+  }
+});
+
 test("a compaction row ends the assistant turn it lands inside", () => {
   // The runtime splices its checkpoint after the anchor entry, so a later
   // fragment of the same provider turn belongs to a new visual turn here too.
@@ -548,4 +564,25 @@ test("an echoed reasoning replay placeholder is not shown as thinking (#1945)", 
   const turn = entries.find((entry) => entry.kind === "assistant-turn");
   assert.ok(turn);
   assert.equal(JSON.stringify(turn).includes('"kind":"thinking"'), false);
+});
+
+test("autonomous conversations remain separate without synthetic user rows", () => {
+  const { entries, visible } = buildTranscriptEntries([
+    message("first", "assistant", "First round", { turnId: "root-1" }),
+    message("tool", "tool", "read result", { turnId: "root-1", toolName: "Read" }),
+    message("answer", "assistant", "First result", { turnId: "root-1" }),
+    message("second", "assistant", "Second round", { turnId: "root-2" }),
+  ]);
+  assert.equal(entries.filter((entry) => entry.kind === "assistant-turn").length, 2);
+  assert.equal(visible.filter((row) => row.role === "user").length, 0);
+});
+
+test("legacy messages and delegates do not create extra root conversation boundaries", () => {
+  const { entries } = buildTranscriptEntries([
+    message("first", "assistant", "First round", { turnId: "root-1" }),
+    message("legacy", "assistant", "Same round", { turnId: " " }),
+    message("delegate", "assistant", "Delegate result", { turnId: "delegate-1", parentToolCallId: "task-1" }),
+    message("second", "assistant", "Second round", { turnId: "root-2" }),
+  ]);
+  assert.equal(entries.filter((entry) => entry.kind === "assistant-turn").length, 2);
 });

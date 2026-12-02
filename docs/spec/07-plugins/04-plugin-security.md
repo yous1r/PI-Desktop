@@ -24,6 +24,12 @@ Main risks:
 - Host API not on the allowlist = does not exist
 - `pi.browser.cdp` methods not on the CDP allowlist = `PERMISSION_DENIED` (no
   cookies, storage, Target, or Fetch; no DevTools websocket)
+- `ui.contextCards` allows bounded text rows for the active local session. It
+  grants no host command, panel, renderer code or read API. Only the main
+  window's top frame may publish the selection, request rows or select a row.
+  Electron main chooses the message from its last accepted group's allowlist,
+  rechecks session, grants, activation scope and plugin load, and sends it to
+  that process only. See [the card contract](03-plugin-api.md#local-session-context-cards).
 
 ## 3. Isolation strategy
 
@@ -163,7 +169,11 @@ Plugins cannot access:
 - Other plugins' data
 - Host secrets through a general-purpose API; `provider.oauth` grants access
   only to the callback's own declared provider credential
-- The host's full session database (unless a controlled API exists in the future)
+- The host's full session database through any general-purpose surface. A
+  controlled API exists: `pi.session` with the `.own` grants (imported sessions
+  only) or the `session.*.all` grants (every live session, approved at install
+  and audited per call). There is no other path to sessions, no SQLite handle,
+  and no transcript file access
 
 ## 5.1 Inter-plugin message bus
 
@@ -348,8 +358,14 @@ outbound path the host owns answers to it.
 
 - **Panel sessions.** `sandbox: true` removes Node, not the network, so a panel
   was previously a full browser that never consulted `net.fetch`. The session now
-  runs a `webRequest` filter, refuses every device permission, and denies
-  `window.open`, which would otherwise mint a window outside the filtered session
+  runs a `webRequest` filter, refuses every device permission except an
+  audio-only microphone request from a plugin granted `ui.microphone` (§8.2), and
+  denies `window.open`, which would otherwise mint a window outside the filtered
+  session. The session is one persisted partition per plugin
+  (`persist:pi-plugin-<pluginId>`), shared by its panel window and its docked
+  views, and both get the same filter. `file:`, `data:`, `blob:`, `devtools:`,
+  `chrome-extension:`, and the read-only theme-asset scheme are not network
+  requests and pass the filter
 - **`pi.net.fetch`.** Checks the allowlist and follows redirects by hand, because
   an allowed host that 30x-es to an undeclared one would carry the request out.
   The host's shared hop loop owns both default and injected single-hop
@@ -371,8 +387,10 @@ outbound path the host owns answers to it.
   instead of being buffered, and a send queue above 4 MiB is refused rather
   than grown. Frames are addressed to the owning plugin only.
 
-An absent, empty, or malformed list means no egress at all, and a bare `*` is
-refused at install so nobody declares their way out. This is what makes a
+An absent, empty, or malformed list means no egress at all, and a bare `*`
+fails `validateManifest()` so nobody declares their way out: `pi-plugin check`
+reports it and the host refuses to load the plugin. The host-core installer
+does not read `net.domains`, so such a package installs and then fails to load. This is what makes a
 generous `fs.read` scope affordable (§6).
 
 Still open, tracked separately: `agent.prompt.inject` (skill text can ask a
@@ -445,6 +463,15 @@ authored, so a prompt-injected transcript cannot relabel `session/delete` as
 something benign. Escape and dismissal are refusals. A headless host with no
 dialog service refuses every dangerous operation outright.
 
+The dialog offers Deny / Allow once. Only `agent/askTool/resolve` also offers
+"Allow until quit", because answering an Agent question approves nothing: the
+Agent's next action still crosses the host's own tool permission gate. The
+grant is in memory, per plugin and operation, and is dropped when the plugin
+is explicitly stopped or the app quits. Approvals (`tool/resolvePermission`,
+`plans/resolve`, `extensions/ui/respond`) and destructive operations are never
+remembered: a plugin-authored answer to them would otherwise approve later
+requests without the user (#2504).
+
 `ui.microphone` allows only the `media` permission, for audio, inside the
 plugin's isolated panel session. Camera and every other device permission stay
 denied, and the plugin receives no native handle: capture stays page-owned.
@@ -470,8 +497,9 @@ user types. A plugin may only map an accelerator to one of its own registered
 commands, and an accelerator the OS reserves, that PI-Desktop itself currently
 spends (the plugin-launcher and window-toggle bindings, `Alt+Space` and
 `Alt+Shift+W` by default; a user rebinding one frees it for plugins), or that
-another plugin holds is refused with
-`LIMIT_EXCEEDED` (at most 8 per plugin) instead of being taken over. A trigger
+  another plugin holds is refused instead of being taken over. Registration
+  reports `SHORTCUT_CONFLICT`, `SHORTCUT_UNAVAILABLE`, or `INVALID_ACCELERATOR`
+  as applicable; `LIMIT_EXCEEDED` enforces at most 8 shortcuts per plugin. A trigger
 runs exactly that one command. Register, unregister, and trigger are audited
 with the plugin id and the result — a registration and a trigger also name the
 accelerator and command — and typed input is never recorded. Every entry is
@@ -561,7 +589,7 @@ present in the plugin API: the methods are gated by those permissions and an
 authorized call is refused with a coded `UNSUPPORTED` refusal that is audited,
 because this host has no device backend yet, so nothing reaches a device.
 `net.websocket` is implemented: connections are host-owned, allowlist-checked,
-bounded, and released with the plugin (§8.1).
+bounded, and released with the plugin (§8.0).
 
 Not enforced yet:
 
@@ -571,19 +599,21 @@ Not enforced yet:
   API it is supposed to use, not one that bypasses it (ADR 0008 D009)
 - CPU / memory limits
 - Signature verification (packages are only sha256-checked)
-- Declared manifest permissions are auto-granted at load time, subject to the
-  user unchecking them at install
+- Declared manifest permissions are granted as a whole. The install review has
+  no per-permission toggle, and the installer refuses a grant that leaves out
+  any declared permission (`PLUGIN_PERMISSION_DENIED: missing grant for
+  <permission>`); a load with no recorded grant takes the declared set
 - A `userSelected` root does not survive a restart, so a plugin has to ask again
   each session
 
-## Workspace execution amendment (ADR 0340)
+## Workspace execution amendment (ADR 0349)
 
-[Workspace execution](18-workspace-execution.md) is the implemented candidate
+[Workspace execution](20-workspace-execution.md) is the implemented candidate
 contract for optional backend placement, captured workspace/session ownership,
 SDK processes/terminals, MCP placement, resources and disconnect behavior.
 It amends Desktop-only backend assumptions in this document. Omitted execution
 metadata retains legacy behavior. Model/device/renderer integrations and local
 Agent persistence remain on Desktop; native remote execution requires separate
 Host/package consent and is not an OS sandbox. See
-[ADR 0340](../../adr/0340-workspace-plugin-execution.md) for the decision and
-spec 18 for migration, limits and release acceptance requirements.
+[ADR 0349](../../adr/0349-workspace-plugin-execution.md) for the decision and
+spec 20 for migration, limits and release acceptance requirements.
