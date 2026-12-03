@@ -2,6 +2,14 @@ import type { ChangelogEntry } from "./changelog.js";
 
 export const ptBREntries: ChangelogEntry[] = [
   {
+    version: "0.24.1",
+    date: "2026-12-03",
+    highlights: [
+      "Corrige a inicialização após atualizar um perfil existente quando modelos salvos fazem referência a um provedor removido.",
+      "Preserva os dados históricos e os backups de migração, mantendo a validação das referências de modos, sessões e registros Goal.",
+    ],
+  },
+  {
     version: "0.24.0",
     date: "2026-11-24",
     highlights: [

@@ -212,3 +212,88 @@ fn completion_report_migration_failure_rolls_back_schema_rows_and_restores_forei
     assert_eq!(version(&backup), 30);
     assert!(!has_report(&backup));
 }
+
+#[test]
+fn completion_report_upgrade_preserves_unrelated_legacy_model_orphans() {
+    for source_version in [30, 31, 32] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pi.sqlite");
+        populated_v30(&path, false);
+        let conn = Connection::open(&path).unwrap();
+        if source_version >= 31 {
+            super::completion_report_migration::migrate(&conn, &path).unwrap();
+        }
+        if source_version >= 32 {
+            super::session_mode_migration::migrate(&conn, &path).unwrap();
+        }
+        conn.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             INSERT INTO models(provider_id,model_id,display_name,updated_at)
+             VALUES ('removed-provider','saved-model','Saved model',123);
+             PRAGMA foreign_keys=ON;",
+        )
+        .unwrap();
+        let models = rows(&conn, "SELECT * FROM models");
+        let violations = rows(&conn, "PRAGMA foreign_key_check");
+        assert_eq!(violations.len(), 1);
+        let runs = rows(&conn, LEGACY_RUN);
+        let gates = rows(&conn, "SELECT * FROM mode_gate_results");
+        drop(conn);
+
+        for _ in 0..2 {
+            let db = Database::open(&path).unwrap();
+            assert_eq!(version(db.conn()), SCHEMA_VERSION);
+            assert_eq!(rows(db.conn(), "SELECT * FROM models"), models);
+            assert_eq!(rows(db.conn(), "PRAGMA foreign_key_check"), violations);
+            assert_eq!(rows(db.conn(), LEGACY_RUN), runs);
+            assert_eq!(rows(db.conn(), "SELECT * FROM mode_gate_results"), gates);
+            assert!(db
+                .conn()
+                .pragma_query_value(None, "foreign_keys", |row| row.get::<_, bool>(0))
+                .unwrap());
+            assert!(db.conn().execute(
+                "INSERT INTO models(provider_id,model_id,display_name,updated_at) VALUES ('removed-provider','new-model','Rejected',124)", [],
+            ).is_err());
+        }
+        let backup = Connection::open(migration_backup_path(&path, source_version)).unwrap();
+        assert_eq!(version(&backup), source_version);
+        assert_eq!(rows(&backup, "SELECT * FROM models"), models);
+    }
+}
+
+#[test]
+fn completion_report_upgrade_rejects_related_orphans_even_with_legacy_model_orphans() {
+    for source_version in [30, 32] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pi.sqlite");
+        populated_v30(&path, false);
+        let conn = Connection::open(&path).unwrap();
+        if source_version >= 31 {
+            super::completion_report_migration::migrate(&conn, &path).unwrap();
+        }
+        if source_version >= 32 {
+            super::session_mode_migration::migrate(&conn, &path).unwrap();
+        }
+        conn.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             INSERT INTO models(provider_id,model_id,display_name,updated_at)
+             VALUES ('removed-provider','saved-model','Saved model',123);
+             UPDATE mode_runs SET session_id='missing-session';
+             PRAGMA foreign_keys=ON;",
+        )
+        .unwrap();
+        let before_schema = schema(&conn);
+        let runs = rows(&conn, LEGACY_RUN);
+        let violations = rows(&conn, "PRAGMA foreign_key_check");
+        drop(conn);
+        assert!(Database::open(&path).is_err());
+        let after = Connection::open(&path).unwrap();
+        assert_eq!(version(&after), source_version);
+        assert_eq!(schema(&after), before_schema);
+        assert_eq!(rows(&after, LEGACY_RUN), runs);
+        assert_eq!(rows(&after, "PRAGMA foreign_key_check"), violations);
+        let backup = Connection::open(migration_backup_path(&path, source_version)).unwrap();
+        assert_eq!(version(&backup), source_version);
+        assert_eq!(rows(&backup, LEGACY_RUN), runs);
+    }
+}

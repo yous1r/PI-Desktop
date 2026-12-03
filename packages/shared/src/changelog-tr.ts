@@ -2,6 +2,14 @@ import type { ChangelogEntry } from "./changelog.js";
 
 export const trEntries: ChangelogEntry[] = [
   {
+    version: "0.24.1",
+    date: "2026-12-03",
+    highlights: [
+      "Kayıtlı modeller kaldırılmış bir sağlayıcıya başvurduğunda mevcut profil yükseltmesinden sonra oluşan başlatma hatasını düzeltir.",
+      "Mod, oturum ve Goal kayıtlarının ilişkilerini doğrulamayı sürdürürken geçmiş verileri ve geçiş yedeklerini korur.",
+    ],
+  },
+  {
     version: "0.24.0",
     date: "2026-11-24",
     highlights: [

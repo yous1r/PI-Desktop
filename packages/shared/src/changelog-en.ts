@@ -2,6 +2,14 @@ import type { ChangelogEntry } from "./changelog.js";
 
 export const enEntries: ChangelogEntry[] = [
   {
+    version: "0.24.1",
+    date: "2026-12-03",
+    highlights: [
+      "Fix startup after upgrading an existing profile when saved model records refer to a removed provider.",
+      "Preserve historical data and migration backups while continuing to validate mode, session, and Goal references.",
+    ],
+  },
+  {
     version: "0.24.0",
     date: "2026-11-24",
     highlights: [

@@ -21,3 +21,20 @@ pub(super) fn with_table_rebuild(
     restore_keys.context("restore foreign keys after schema rebuild")?;
     result
 }
+
+/// Validate the rebuilt table's outgoing and incoming references. Historical
+/// violations between untouched tables must not block an unrelated upgrade or
+/// cause it to discard user data. Enforcement remains enabled after migration.
+pub(super) fn validate_table_foreign_keys(conn: &Connection, table: &str) -> Result<()> {
+    let invalid = conn
+        .prepare(
+            "SELECT 1 FROM pragma_foreign_key_check
+         WHERE \"table\" = ?1 COLLATE NOCASE OR parent = ?1 COLLATE NOCASE",
+        )?
+        .exists([table])?;
+    anyhow::ensure!(
+        !invalid,
+        "foreign key check failed for rebuilt table {table}"
+    );
+    Ok(())
+}

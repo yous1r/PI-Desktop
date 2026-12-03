@@ -222,3 +222,39 @@ fn session_mode_migration_foreign_key_failure_rolls_back_the_replacement() {
         .unwrap();
     assert_eq!(count, 2);
 }
+
+#[test]
+fn session_mode_migration_preserves_unrelated_legacy_foreign_key_violations() {
+    let (_dir, conn, path) = fixture("CHECK (mode IN ('agent','plan','goal'))");
+    conn.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         CREATE TABLE providers(id TEXT PRIMARY KEY);
+         CREATE TABLE models(provider_id TEXT REFERENCES providers(id), model_id TEXT,
+             PRIMARY KEY(provider_id,model_id)) WITHOUT ROWID;
+         INSERT INTO models VALUES('removed-provider','saved-model');
+         PRAGMA foreign_keys=ON;",
+    )
+    .unwrap();
+    migrate(&conn, &path).unwrap();
+    assert_eq!(version(&conn), 32);
+    conn.execute("UPDATE sessions SET mode='review'", [])
+        .unwrap();
+    let child: String = conn
+        .query_row("SELECT session_id FROM children", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(child, "saved");
+    let saved: String = conn
+        .query_row("SELECT model_id FROM models", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(saved, "saved-model");
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap(),
+        1
+    );
+    assert!(conn
+        .pragma_query_value(None, "foreign_keys", |row| row.get::<_, bool>(0))
+        .unwrap());
+}

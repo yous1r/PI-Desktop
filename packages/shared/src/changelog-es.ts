@@ -2,6 +2,14 @@ import type { ChangelogEntry } from "./changelog.js";
 
 export const esEntries: ChangelogEntry[] = [
   {
+    version: "0.24.1",
+    date: "2026-12-03",
+    highlights: [
+      "Corrige el inicio tras actualizar un perfil existente cuando los modelos guardados hacen referencia a un proveedor eliminado.",
+      "Conserva los datos históricos y las copias de seguridad de migración, y sigue validando las referencias de modos, sesiones y Goal.",
+    ],
+  },
+  {
     version: "0.24.0",
     date: "2026-11-24",
     highlights: [

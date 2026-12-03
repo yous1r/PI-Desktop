@@ -1385,3 +1385,24 @@ Use synthetic Darwin x64/arm64 uname responses through production SSH bootstrap,
 - **Milestone:** v0.24.0 integration.
 - **Status:** Required candidate regression; this catalog does not certify an
   application or package upgrade.
+
+## E2E-DB-legacy-model-orphans-upgrade
+
+- **Preconditions:** Isolated populated schema 30, 31 and 32 fixtures, including
+  cached models referencing a removed provider. Never use a live user profile.
+- **Steps:** Start the Host through its normal process entry point, complete
+  the handshake, list the saved session, create a new session, then restart.
+  Inspect the resulting schema, original model rows and source-version backup.
+  Repeat the schema 30 case with the packaged Desktop and an isolated browser
+  profile to exercise Main, Host, preload and renderer together.
+- **Expected:** Each fixture reaches schema 36 and remains usable after restart;
+  historical model rows and their existing violations are preserved. Normal
+  writes continue to enforce foreign keys. Invalid references to or from a
+  rebuilt table still fail and roll back with a readable backup.
+- **Coverage:** `completion_report_migration_tests.rs`,
+  `session_mode_migration_tests.rs`, and
+  `node scripts/e2e-db-legacy-model-orphans.mjs` with
+  `PI_DESKTOP_HOST_BIN` pointing to the candidate binary. Packaged launch
+  uses the existing boot probe with synthetic upgrade data.
+- **Specs:** [Structured completion reports](../../03-runtime/04-data-storage.md#structured-completion-reports-schema-31).
+- **Acceptance:** Backwards-compatible startup without deleting user data.

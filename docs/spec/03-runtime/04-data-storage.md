@@ -2279,7 +2279,15 @@ Existing elapsed time, Goal queue intent, accounting and immutable snapshots
 are preserved. The migration backup precedes the column and version stamp.
 The existing wait-reason CHECK is widened transactionally by a lossless table
 replacement. All columns, indexes, triggers and child gate rows are retained;
-foreign keys are checked and enforcement restored, including on rollback.
+foreign keys from the rebuilt table and all tables referencing it are checked,
+and enforcement is restored, including on rollback. The same validation boundary
+applies to the v31-to-v32 session rebuild. The v32-to-v33 legacy Goal repair
+also validates its retained turn/execution/Goal history when retiring the writer.
+Historical foreign-key violations between untouched tables (for example, cached
+models whose provider was removed) remain unchanged and do not block these
+upgrades. No migration deletes those rows or synthesizes a provider to satisfy
+its check. Violations involving a rebuilt table still fail closed with its
+source-version backup and transaction rollback. The final schema stays v36.
 
 The optional wire `completionReport` retains the last bounded model-submitted
 criterion outcomes, evidence, remaining work and blocker reason. It is not an
