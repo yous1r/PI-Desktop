@@ -2,6 +2,14 @@ import type { ChangelogEntry } from "./changelog.js";
 
 export const frEntries: ChangelogEntry[] = [
   {
+    version: "0.24.1",
+    date: "2026-12-03",
+    highlights: [
+      "Corrige le démarrage après la mise à niveau d’un profil existant lorsque des modèles enregistrés font référence à un fournisseur supprimé.",
+      "Préserve les données historiques et les sauvegardes de migration tout en validant les références des modes, sessions et enregistrements Goal.",
+    ],
+  },
+  {
     version: "0.24.0",
     date: "2026-11-24",
     highlights: [

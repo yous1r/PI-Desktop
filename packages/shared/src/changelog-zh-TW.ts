@@ -2,6 +2,14 @@ import type { ChangelogEntry } from "./changelog.js";
 
 export const zhTWEntries: ChangelogEntry[] = [
   {
+    version: "0.24.1",
+    date: "2026-12-03",
+    highlights: [
+      "修正升級既有資料後，因歷史模型記錄所屬的服務商已刪除而無法啟動的問題。",
+      "保留歷史資料與遷移備份，並持續檢查模式、工作階段及 Goal 記錄的關聯完整性。",
+    ],
+  },
+  {
     version: "0.24.0",
     date: "2026-11-24",
     highlights: [

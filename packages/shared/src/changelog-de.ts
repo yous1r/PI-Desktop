@@ -2,6 +2,14 @@ import type { ChangelogEntry } from "./changelog.js";
 
 export const deEntries: ChangelogEntry[] = [
   {
+    version: "0.24.1",
+    date: "2026-12-03",
+    highlights: [
+      "Behebt Startfehler nach einem Profil-Upgrade, wenn gespeicherte Modelle auf einen entfernten Anbieter verweisen.",
+      "Bewahrt vorhandene Daten und Migrationssicherungen und prüft weiterhin Verweise zwischen Modi, Sitzungen und Goal-Datensätzen.",
+    ],
+  },
+  {
     version: "0.24.0",
     date: "2026-11-24",
     highlights: [

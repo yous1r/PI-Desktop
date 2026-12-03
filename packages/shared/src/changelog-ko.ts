@@ -2,6 +2,14 @@ import type { ChangelogEntry } from "./changelog.js";
 
 export const koEntries: ChangelogEntry[] = [
   {
+    version: "0.24.1",
+    date: "2026-12-03",
+    highlights: [
+      "저장된 모델이 삭제된 공급자를 참조할 때 기존 프로필을 업그레이드한 후 앱이 시작되지 않는 문제를 수정했습니다.",
+      "기존 데이터와 마이그레이션 백업을 보존하면서 모드, 세션 및 Goal 기록의 참조 무결성을 계속 검사합니다.",
+    ],
+  },
+  {
     version: "0.24.0",
     date: "2026-11-24",
     highlights: [
