@@ -35,11 +35,8 @@ pub(super) fn widen_session_modes(tx: &Transaction<'_>) -> Result<()> {
     for object in objects {
         tx.execute_batch(&object)?;
     }
-    if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
-        return Err(anyhow!(
-            "foreign key check failed during session mode migration"
-        ));
-    }
+    super::schema_rebuild::validate_table_foreign_keys(tx, "sessions")
+        .context("foreign key check failed during session mode migration")?;
     Ok(())
 }
 

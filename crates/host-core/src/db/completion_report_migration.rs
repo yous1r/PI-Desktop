@@ -45,11 +45,8 @@ pub(super) fn initialize(tx: &Transaction<'_>) -> Result<()> {
     for object in objects {
         tx.execute_batch(&object)?;
     }
-    if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
-        return Err(anyhow!(
-            "foreign key check failed during completion report migration"
-        ));
-    }
+    super::schema_rebuild::validate_table_foreign_keys(tx, "mode_runs")
+        .context("foreign key check failed during completion report migration")?;
     Ok(())
 }
 
